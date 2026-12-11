@@ -1,0 +1,65 @@
+{
+  "cases": [
+    {
+      "name": "quote_image_should_attach_image_component",
+      "why": "引用图片只出 Plain 时，模型看不到被引用的原图",
+      "item": {
+        "session": "123456789@chatroom",
+        "sender": "wxid_sender_example",
+        "nick": "Owner",
+        "id": "golden-quote-1",
+        "ltype": "244813135921",
+        "content": "（引用 Member：[图片]）@bot 图中这款设备是什么型号",
+        "quote": {
+          "name": "Member",
+          "text": "[图片]",
+          "type": "3",
+          "image_md5": "00000000000000000000000000000000",
+          "image_aeskey": "00000000000000000000000000000000",
+          "image_svrid": "1000000000000000000"
+        },
+        "reply": "@bot 图中这款设备是什么型号",
+        "ts": 1796272210
+      },
+      "expect_components": ["Image", "Plain"],
+      "expect_text_contains": "图中这款设备"
+    },
+    {
+      "name": "plain_text_should_stay_plain",
+      "why": "防止观测改造把普通文本误包成 Image 或引用",
+      "item": {
+        "session": "123456789@chatroom",
+        "sender": "wxid_sender_example",
+        "nick": "Owner",
+        "id": "golden-plain-1",
+        "ltype": "1",
+        "content": "早上好",
+        "quote": null,
+        "reply": "早上好",
+        "ts": 1796272211
+      },
+      "expect_components": ["Plain"],
+      "expect_text_contains": "早上好"
+    },
+    {
+      "name": "direct_image_should_attach_image_component",
+      "why": "普通群图从 fixture 进入消息链，不应退化成只有 [图片] 占位",
+      "item": {
+        "session": "123456789@chatroom",
+        "sender": "wxid_member_example",
+        "nick": "Member",
+        "id": "golden-image-1",
+        "ltype": "3",
+        "content": "wxid_member_example:\\n[图片]",
+        "media_path": "tests/fixtures/sample.jpg",
+        "media_md5": "",
+        "media_big": false,
+        "quote": null,
+        "reply": "[图片]",
+        "ts": 1796272212
+      },
+      "expect_components": ["Image"],
+      "expect_text_contains": ""
+    }
+  ]
+}

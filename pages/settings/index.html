@@ -1,0 +1,297 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="dark">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>VchatGO 微信适配器</title>
+  <link rel="stylesheet" href="./style.css">
+  <script src="/api/plugin/page/bridge-sdk.js"></script>
+</head>
+<body>
+<div class="app">
+  <aside class="side">
+    <div class="brand">
+      <div class="avatar" aria-hidden="true"><img alt="VchatGO" src="data:image/png;base64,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"></div>
+      <div class="brand-text">
+        <h1>VchatGO</h1>
+        <p>weixin_vchatgo</p>
+      </div>
+    </div>
+    <nav id="nav">
+      <button type="button" data-tab="overview" class="on"><span class="ico">◎</span>概览</button>
+      <button type="button" data-tab="connection"><span class="ico">⇄</span>连接</button>
+      <button type="button" data-tab="sessions"><span class="ico">☰</span>会话</button>
+      <button type="button" data-tab="send"><span class="ico">➤</span>发送</button>
+      <button type="button" data-tab="voice"><span class="ico">◉</span>语音</button>
+      <button type="button" data-tab="fullscreen"><span class="ico">▣</span>全屏守门</button>
+      <button type="button" data-tab="advanced"><span class="ico">⚙</span>高级</button>
+      <button type="button" data-tab="logs"><span class="ico">≡</span>日志</button>
+    </nav>
+    <div class="side-foot">
+      <span id="conn-dot" class="dot"></span>
+      <span id="conn-text">连接中…</span>
+    </div>
+  </aside>
+
+  <main>
+    <header class="topbar">
+      <div>
+        <h2 id="tab-title">概览</h2>
+        <p id="tab-sub">运行状态与最近一次错误</p>
+      </div>
+      <div class="top-actions">
+        <span id="state-pill" class="pill">读取中</span>
+        <button type="button" id="save-btn" class="primary">保存并应用</button>
+      </div>
+    </header>
+
+    <form id="cfg" autocomplete="off">
+      <section class="panel on" data-panel="overview">
+        <article class="hero">
+          <div class="hero-main">
+            <div class="hero-title">当前状态</div>
+            <div class="hero-value" id="ov-state">—</div>
+            <div class="hero-sub" id="ov-error">等待心跳…</div>
+          </div>
+          <div class="hero-side">
+            <div><span>数据源</span><b id="ov-source">—</b></div>
+            <div><span>开库</span><b id="ov-db">—</b></div>
+            <div><span>客户端</span><b id="ov-client">—</b></div>
+          </div>
+        </article>
+
+        <div class="grid">
+          <div class="kv"><span>助手进程</span><b id="ov-pid">—</b></div>
+          <div class="kv"><span>轮询间隔</span><b id="ov-poll">—</b></div>
+          <div class="kv"><span>发送后端</span><b id="ov-backend">—</b></div>
+          <div class="kv"><span>发送器</span><b id="ov-sender">—</b></div>
+          <div class="kv"><span>窗口位置</span><b id="ov-win">—</b></div>
+          <div class="kv"><span>白名单会话</span><b id="ov-sessions">—</b></div>
+          <div class="kv"><span>今日 收 / 发</span><b id="ov-counts">—</b></div>
+          <div class="kv"><span>最近入站</span><b id="ov-last">—</b></div>
+        </div>
+
+        <div class="feature-strip" id="feature-strip"></div>
+
+        <div class="note" id="ov-last-text">最近一条消息：—</div>
+
+        <div class="row-actions">
+          <button type="button" class="ghost" data-action="restart_source">重新连接源</button>
+          <button type="button" class="ghost" data-action="test_open">测试开库</button>
+          <button type="button" class="ghost" id="copy-diag">复制诊断 JSON</button>
+        </div>
+      </section>
+
+      <section class="panel" data-panel="connection">
+        <div class="card">
+          <div class="card-head"><h3>消息源</h3><p>默认 WCDB 直读；连续失败才回退 WeFlow 推送。第一次接入先填数据库目录和机器人 wxid。</p></div>
+          <div class="field">
+            <label>消息源 <code>source_mode</code></label>
+            <select name="source_mode">
+              <option value="auto">auto（直读优先，失败回退）</option>
+              <option value="wcdb">wcdb（只直读，最稳）</option>
+              <option value="weflow">weflow（只 SSE，需另装 WeFlow）</option>
+            </select>
+          </div>
+          <div class="field half">
+            <div><label>轮询间隔 <code>poll_sec</code></label><input name="poll_sec" type="number" min="2" max="120" step="1"><span class="hint">2–120 秒；越小越实时，磁盘读也越多</span></div>
+            <div><label>轮询上限 <code>poll_sec_max</code></label><input name="poll_sec_max" type="number" min="1" max="120" step="1"><span class="hint">首字延迟主要由它决定，默认 2 秒</span></div>
+          </div>
+          <div class="field"><label>数据库目录 <code>db_root</code></label><input name="db_root" type="text" spellcheck="false"><span class="hint">xwechat_files 所在目录，例如 C:\Tencent Chat History\xwechat_files</span></div>
+          <div class="field half">
+            <div><label>机器人库目录 <code>my_wxid</code></label><input name="my_wxid" type="text" spellcheck="false"><span class="hint">带 _xxxx 后缀的库目录名</span></div>
+            <div><label>机器人微信号 <code>bot_wxid</code></label><input name="bot_wxid" type="text" spellcheck="false"><span class="hint">不带后缀，用于过滤自己发的消息</span></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h3>WeFlow 回退源 <span class="opt-tag">选装</span></h3><p>只有 source_mode=weflow 或 WCDB 连续失败回退时才用到；不装 WeFlow 也能用 WCDB 直读。</p></div>
+          <div class="field"><label>服务地址 <code>weflow_base_url</code></label><input name="weflow_base_url" type="text" spellcheck="false" placeholder="http://127.0.0.1:5031"></div>
+          <div class="field">
+            <label>访问令牌 <code>weflow_access_token</code></label>
+            <input name="weflow_access_token" type="password" spellcheck="false" placeholder="留空表示不修改">
+            <span class="hint" id="token-hint">—</span>
+          </div>
+          <div class="row-actions"><button type="button" class="ghost" data-action="test_open">测试开库</button></div>
+        </div>
+      </section>
+
+      <section class="panel" data-panel="sessions">
+        <div class="card">
+          <div class="card-head"><h3>会话白名单</h3><p>只轮询这些会话：主人私聊 wxid、群 …@chatroom。每行一个；不填就不会接收任何消息。</p></div>
+          <div class="field">
+            <label>白名单 <code>sessions</code></label>
+            <textarea name="sessions" rows="7" spellcheck="false" placeholder="wxid_owner_example&#10;123456789@chatroom"></textarea>
+          </div>
+          <div class="field">
+            <label>机器人昵称 <code>bot_nicknames</code></label>
+            <input name="bot_nicknames" type="text" spellcheck="false" placeholder="逗号分隔，例如 不吃白饭小瘦鱼,大肥鱼">
+            <span class="hint">群里 @ 这些名字会触发回复</span>
+          </div>
+          <div class="field">
+            <label>主人号别名 <code>owner_names</code></label>
+            <input name="owner_names" type="text" spellcheck="false" placeholder="主人">
+            <span class="hint">用于窗口标题匹配主人私聊，默认「主人」</span>
+          </div>
+          <div class="row-actions">
+            <button type="button" class="ghost" id="pick-sessions">从库里拉取会话</button>
+            <span class="hint" id="pick-hint">点下面的会话即可加入/移出上方列表</span>
+          </div>
+          <div id="session-list" class="session-list"></div>
+        </div>
+      </section>
+
+      <section class="panel" data-panel="send">
+        <div class="card">
+          <div class="card-head"><h3>发送引擎</h3><p>VchatGO 的默认路线是「每会话独立窗 + 无焦点投递」；只有图片/文件需要时才短暂回退 legacy。</p></div>
+          <div class="field">
+            <label>发送后端 <code>send_backend</code></label>
+            <select name="send_backend">
+              <option value="single">single（单窗无焦点，推荐）</option>
+              <option value="postmsg">postmsg（PostMessage 注入）</option>
+              <option value="legacy">legacy（屏外激活 + 剪贴板）</option>
+            </select>
+          </div>
+          <div class="switch-row"><div><b>图片/文件回退 legacy <code>media_clipboard_fallback</code></b><p>图片、文件允许短暂使用剪贴板；发送后还原。关闭后只走无焦点文本。</p></div><label class="switch"><input type="checkbox" name="media_clipboard_fallback"><span></span></label></div>
+          <div class="switch-row"><div><b>常驻屏外看门狗 <code>uia_keep_offscreen</code></b><p>窗口漂回屏内就停回屏外；默认关闭，避免频繁改写窗口尺寸。</p></div><label class="switch"><input type="checkbox" name="uia_keep_offscreen"><span></span></label></div>
+          <div class="switch-row"><div><b>legacy 屏外发送 <code>uia_offscreen_send</code></b><p>legacy 发送时把窗口停到虚拟屏外；single 后端不读这个键。</p></div><label class="switch"><input type="checkbox" name="uia_offscreen_send"><span></span></label></div>
+          <div class="switch-row"><div><b>还原剪贴板 <code>uia_restore_clipboard</code></b><p>发送前后快照/还原剪贴板，避免覆盖你正在复制的内容。</p></div><label class="switch"><input type="checkbox" name="uia_restore_clipboard"><span></span></label></div>
+          <div class="field half">
+            <div><label>看门狗周期 <code>offscreen_watch_sec</code></label><input name="offscreen_watch_sec" type="number" min="0" max="3600" step="1"><span class="hint">0 = 关闭</span></div>
+            <div><label>附件落盘目录 <code>attachments_dir</code></label><input name="attachments_dir" type="text" spellcheck="false"><span class="hint">图片/文件缓存目录</span></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h3>测试发送</h3><p>直连发送器，不经策略闸；客户端未运行时会失败。先用主人私聊验证，再放开群聊。</p></div>
+          <div class="field half">
+            <div><label>会话</label><input id="test-contact" type="text" spellcheck="false" placeholder="wxid_... 或 ...@chatroom"></div>
+            <div><label>文本</label><input id="test-text" type="text" value="这是 VchatGO 设置页的测试消息"></div>
+          </div>
+          <div class="row-actions"><button type="button" class="primary small" id="test-send">发送测试</button><span class="hint" id="send-result"></span></div>
+        </div>
+      </section>
+
+      <section class="panel" data-panel="voice">
+        <div class="card">
+          <div class="card-head"><h3>语音气泡总开关</h3><p>关闭时所有语音都走文字；打开后，AstrBot 回复里的语音段和 [[voice]] 标记才会尝试合成并发送。</p></div>
+          <div class="switch-row"><div><b>允许发送语音 <code>voice_enabled</code></b><p>这是总开关；关闭后下面的 TTS / Soundpad 配置都不会生效。</p></div><label class="switch"><input type="checkbox" name="voice_enabled"><span></span></label></div>
+          <div class="field">
+            <label>播放后端 <code>voice_backend</code></label>
+            <select name="voice_backend">
+              <option value="soundpad">soundpad（APO 注入，推荐；不抢录音设备）</option>
+              <option value="vbcable">vbcable（虚拟声卡，发送时借用录音端）</option>
+            </select>
+          </div>
+          <div class="field"><label>语音标记 <code>voice_marker</code></label><input name="voice_marker" type="text" spellcheck="false" placeholder="[[voice]]"><span class="hint">回复文本里命中整句标记才转语音</span></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h3>火山 TTS <span class="opt-tag">选装</span></h3><p>用于把文字合成为 mp3。三项凭据留空时会回落到 AstrBot 的 volc-tts provider；都没有就只能发文字。</p></div>
+          <div class="field half">
+            <div><label>AppID <code>voice_tts_appid</code></label><input name="voice_tts_appid" type="text" spellcheck="false"></div>
+            <div><label>音色 <code>voice_tts_voice</code></label><input name="voice_tts_voice" type="text" spellcheck="false" placeholder="S_xxxx"></div>
+          </div>
+          <div class="field">
+            <label>Token <code>voice_tts_token</code></label>
+            <input name="voice_tts_token" type="password" spellcheck="false" placeholder="留空表示不修改">
+            <span class="hint" id="voice-token-hint">—</span>
+          </div>
+          <div class="field"><label>资源 <code>voice_tts_resource</code></label><input name="voice_tts_resource" type="text" spellcheck="false" placeholder="seed-icl-2.0"><span class="hint">音色和资源必须配套，混用会报 55000000</span></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h3>Soundpad 后端 <span class="opt-tag">选装</span></h3><p>默认后端。Soundpad 播放 mp3，APO 注入真实麦克风；发送期间不切换系统录音设备。</p></div>
+          <div class="field"><label>Soundpad 路径 <code>soundpad_exe</code></label><input name="soundpad_exe" type="text" spellcheck="false" placeholder="C:\Program Files (x86)\Steam\steamapps\common\Soundpad\Soundpad.exe"></div>
+          <div class="field half">
+            <div><label>Steam AppID <code>soundpad_appid</code></label><input name="soundpad_appid" type="text" spellcheck="false" placeholder="629520"></div>
+            <div><label>库条目名 <code>soundpad_title</code></label><input name="soundpad_title" type="text" spellcheck="false" placeholder="wechat_voice"></div>
+          </div>
+          <div class="field"><label>固定 mp3 路径 <code>soundpad_voice_file</code></label><input name="soundpad_voice_file" type="text" spellcheck="false"><span class="hint">每次发送前原子覆盖；Soundpad 条目引用这个文件</span></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h3>VB-Cable 后端 <span class="opt-tag">选装</span></h3><p>只有 playback 后端选 vbcable 时才读这两项；发送期间临时借用默认录音端，结束无条件还原。</p></div>
+          <div class="field half">
+            <div><label>播放端关键字 <code>voice_device_key</code></label><input name="voice_device_key" type="text" spellcheck="false" placeholder="VB-Audio"></div>
+            <div><label>借用录音端 <code>voice_record_device</code></label><input name="voice_record_device" type="text" spellcheck="false" placeholder="CABLE Output"></div>
+          </div>
+          <div class="field"><label>ffmpeg 目录 <code>voice_ffmpeg_dir</code></label><input name="voice_ffmpeg_dir" type="text" spellcheck="false"><span class="hint">留空则使用 PATH 里的 ffmpeg</span></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h3>失败降级 <span class="opt-tag">选装</span></h3><p>语音发送失败时，把 mp3 转写成文字补发；不配就保持沉默，宁可不发也不发错。</p></div>
+          <div class="field"><label>STT 端点 <code>voice_stt_url</code></label><input name="voice_stt_url" type="text" spellcheck="false" placeholder="http://127.0.0.1:6191/v1/audio/transcriptions"></div>
+        </div>
+      </section>
+
+      <section class="panel" data-panel="fullscreen">
+        <div class="card">
+          <div class="card-head"><h3>全屏守门</h3><p>检测到全屏游戏/全屏窗口时，媒体和语音先落盘暂存，退出全屏后按原顺序续发；不会抢键鼠。</p></div>
+          <div class="switch-row"><div><b>启用全屏暂存 <code>fullscreen_defer_enabled</code></b><p>关闭后回到旧行为：等 10 分钟仍发不出去就丢弃。</p></div><label class="switch"><input type="checkbox" name="fullscreen_defer_enabled"><span></span></label></div>
+          <div class="field"><label>最长暂存 <code>fullscreen_defer_max_min</code></label><input name="fullscreen_defer_max_min" type="number" min="1" max="1440" step="1"><span class="hint">分钟；默认 480 = 8 小时，超时告警并丢弃</span></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h3>QQ 确认 <span class="opt-tag">选装</span></h3><p>全屏暂存时给主人 QQ 发一条确认提示；可以用 /wxgate send 立刻发，或 /wxgate drop 取消。</p></div>
+          <div class="switch-row"><div><b>启用 QQ 确认 <code>fullscreen_confirm_qq_enabled</code></b><p>需要已配置 NapCat/QQ 适配器；不装 QQ 不影响暂存本身。</p></div><label class="switch"><input type="checkbox" name="fullscreen_confirm_qq_enabled"><span></span></label></div>
+          <div class="field half">
+            <div><label>主人 QQ <code>fullscreen_owner_qq</code></label><input name="fullscreen_owner_qq" type="text" spellcheck="false"><span class="hint">留空则读 platform_guard 的 ownerQQ</span></div>
+            <div><label>QQ 平台 ID <code>fullscreen_qq_platform</code></label><input name="fullscreen_qq_platform" type="text" spellcheck="false" placeholder="napcat-dsh"></div>
+          </div>
+          <div class="note">命令：<code>/wxgate list</code> 查看队列 · <code>/wxgate send &lt;ID|all&gt;</code> 立即发送 · <code>/wxgate drop &lt;ID|all&gt;</code> 取消</div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h3>游戏识别 <span class="opt-tag">高级</span></h3><p>默认覆盖 CS2 的无边框全屏。窗口类名和进程名任一命中，就进入暂存。</p></div>
+          <div class="field">
+            <label>窗口类名 <code>fullscreen_game_classes</code></label>
+            <textarea name="fullscreen_game_classes" rows="4" spellcheck="false" placeholder="SDL_app&#10;UnityWndClass"></textarea>
+            <span class="hint">每行一个；默认 SDL_app / UnityWndClass / UnrealWindow / CryENGINE / D3D Window</span>
+          </div>
+          <div class="field">
+            <label>进程名 <code>fullscreen_game_processes</code></label>
+            <textarea name="fullscreen_game_processes" rows="3" spellcheck="false" placeholder="cs2.exe&#10;csgo.exe"></textarea>
+            <span class="hint">每行一个，小写，含 .exe；窗口化游戏兜底</span>
+          </div>
+        </div>
+      </section>
+
+      <section class="panel" data-panel="advanced">
+        <div class="card">
+          <div class="card-head"><h3>媒体与补投</h3><p>影响图片等待、头像缓存和断线补投；不确定就保持默认。</p></div>
+          <div class="field half">
+            <div><label>图片等待 <code>image_wait_sec</code></label><input name="image_wait_sec" type="number" min="0" max="120" step="1"><span class="hint">0 = 内部默认 60 秒</span></div>
+            <div><label>头像刷新 <code>avatar_refresh_sec</code></label><input name="avatar_refresh_sec" type="number" min="30" max="3600" step="1"><span class="hint">30–3600 秒，默认 300</span></div>
+          </div>
+          <div class="field"><label>头像缓存文件 <code>avatar_file</code></label><input name="avatar_file" type="text" spellcheck="false"><span class="hint">留空 = data/wechat-avatars.json</span></div>
+          <div class="field"><label>断线补投 <code>backfill_minutes</code></label><input name="backfill_minutes" type="number" min="0" max="120" step="1"><span class="hint">0 = 关闭；补进上下文但不触发回复，防刷屏</span></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h3>状态与流水 <span class="opt-tag">选装</span></h3><p>给外部看板等消费者读的事实来源；留空 = 不写。</p></div>
+          <div class="field"><label>状态文件 <code>status_file</code></label><input name="status_file" type="text" spellcheck="false"></div>
+          <div class="field"><label>消息流水目录 <code>message_dir</code></label><input name="message_dir" type="text" spellcheck="false"><span class="hint">messages-wechat-YYYY-MM-DD.jsonl</span></div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h3>诊断</h3><p>排障时打开详细日志；平时关掉，避免日志膨胀。</p></div>
+          <div class="switch-row"><div><b>发送器详细日志 <code>uia_detailed_logging</code></b><p>打印 UIA 每一步和窗口状态，只在排障时开。</p></div><label class="switch"><input type="checkbox" name="uia_detailed_logging"><span></span></label></div>
+          <div class="row-actions"><button type="button" class="ghost" id="copy-diag-2">复制诊断 JSON</button><span class="hint">当前页面状态，不含 token 明文</span></div>
+        </div>
+      </section>
+
+      <section class="panel" data-panel="logs">
+        <div class="card">
+          <div class="card-head"><h3>插件日志</h3><p>只收 [wcdb] / [adapter] / [weflow] / [status] 相关行，最多 500 行。</p></div>
+          <div class="row-actions"><button type="button" class="ghost" id="refresh-logs">刷新</button><span class="hint" id="logs-hint">—</span></div>
+          <pre id="log-box" class="logbox">尚未加载</pre>
+        </div>
+      </section>
+    </form>
+  </main>
+</div>
+<div id="toast" class="toast"></div>
+<script src="./app.js"></script>
+</body>
+</html>

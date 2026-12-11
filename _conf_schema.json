@@ -1,0 +1,269 @@
+{
+  "source_mode": {
+    "description": "消息源：auto=优先 WCDB 直读、连续失败回退 WeFlow 推送；wcdb=只直读；weflow=只订阅 5031 SSE",
+    "type": "string",
+    "default": "auto"
+  },
+  "poll_sec": {
+    "description": "WCDB 轮询间隔（秒，2-120）。越小越实时，磁盘读也越多",
+    "type": "int",
+    "default": 5
+  },
+  "poll_sec_max": {
+    "description": "轮询间隔上限（秒，1-120）。实测首字延迟主要由它决定，默认 2；调大更省磁盘但更慢",
+    "type": "int",
+    "default": 2
+  },
+  "db_root": {
+    "description": "微信 4.x 数据根目录（xwechat_files 所在），例如 C:\\Tencent Chat History\\xwechat_files",
+    "type": "string",
+    "default": "C:\\Tencent Chat History\\xwechat_files"
+  },
+  "my_wxid": {
+    "description": "机器人账号的库目录名（带 _xxxx 后缀），例如 wxid_xxx_5c18",
+    "type": "string",
+    "default": ""
+  },
+  "bot_wxid": {
+    "description": "机器人微信号（不带后缀），用于过滤自己发的消息",
+    "type": "string",
+    "default": ""
+  },
+  "bot_nicknames": {
+    "description": "机器人昵称（群里 @ 这些名字会触发回复；WeFlow 源也用它判断自己发的）",
+    "type": "list",
+    "default": []
+  },
+  "owner_names": {
+    "description": "主人号私聊的显示别名（窗口标题匹配主人私聊用，默认「主人」）",
+    "type": "list",
+    "default": [
+      "主人"
+    ]
+  },
+  "owner_wxid": {
+    "description": "主人微信号（不带后缀）。配置后主人消息会标成 AstrBot 管理员（event.role=admin），否则管理员权限的插件命令在微信会被拒",
+    "type": "string",
+    "default": ""
+  },
+  "sessions": {
+    "description": "轮询/接收的微信会话白名单：主人私聊 wxid、群 …@chatroom；可用设置页「会话」分区从库里挑",
+    "type": "list",
+    "default": []
+  },
+  "weflow_base_url": {
+    "description": "WeFlow 推送服务地址（回退源 / 图片下载用）",
+    "type": "string",
+    "default": "http://127.0.0.1:5031"
+  },
+  "weflow_access_token": {
+    "description": "WeFlow 访问令牌（仅回退源用；设置页保存后不回显全文）",
+    "type": "string",
+    "default": ""
+  },
+  "send_backend": {
+    "description": "发送引擎：single=每会话独立窗 + 无焦点键盘投递（当前默认）；postmsg=PostMessage 注入；legacy=屏外激活 + 剪贴板快照还原",
+    "type": "string",
+    "default": "single"
+  },
+  "media_clipboard_fallback": {
+    "description": "图片/文件是否允许回退 legacy 发送（需要短暂使用剪贴板，发送后还原）",
+    "type": "bool",
+    "default": true
+  },
+  "uia_keep_offscreen": {
+    "description": "常驻屏外看门狗（已停用：窗口停靠改由发送器每次发送前后负责，避免改写窗口尺寸导致点击打偏）",
+    "type": "bool",
+    "default": false
+  },
+  "uia_offscreen_send": {
+    "description": "legacy 发送时把窗口停到虚拟屏外再操作（当前默认关闭，single 后端不读这个键）",
+    "type": "bool",
+    "default": false
+  },
+  "uia_restore_clipboard": {
+    "description": "legacy 发送前后快照/还原剪贴板（你正在复制的内容不会被覆盖）",
+    "type": "bool",
+    "default": true
+  },
+  "offscreen_watch_sec": {
+    "description": "屏外看门狗周期（秒；默认 15，0=关闭）。每轮把机器人微信窗口压回屏外，再顺带把被压出去的主人窗口还原。",
+    "type": "int",
+    "default": 15
+  },
+  "attachments_dir": {
+    "description": "微信图片/附件落盘目录（WeFlow 源图片下载用）",
+    "type": "string",
+    "default": ""
+  },
+  "backfill_minutes": {
+    "description": "重启/断线恢复后补投窗口（分钟，0=关闭；只入上下文不回复，防刷屏）",
+    "type": "int",
+    "default": 30
+  },
+  "uia_detailed_logging": {
+    "description": "发送器详细日志（排障用，平时关）",
+    "type": "bool",
+    "default": false
+  },
+  "image_wait_sec": {
+    "description": "等微信把原图落盘的最长秒数（0-120，0 = 用内部默认 60）",
+    "type": "int",
+    "default": 0
+  },
+  "avatar_refresh_sec": {
+    "description": "头像缓存刷新周期（秒，30-3600）",
+    "type": "int",
+    "default": 300
+  },
+  "avatar_file": {
+    "description": "头像缓存文件路径（留空 = 插件 data/wechat-avatars.json）",
+    "type": "string",
+    "default": ""
+  },
+  "status_file": {
+    "description": "运行状态心跳文件（外部看板读取；留空=不写）",
+    "type": "string",
+    "default": ""
+  },
+  "message_dir": {
+    "description": "微信收发消息流水目录（messages-wechat-YYYY-MM-DD.jsonl；留空=不写）",
+    "type": "string",
+    "default": ""
+  },
+  "voice_enabled": {
+    "description": "语音气泡总开关：Record 组件（对面语音回语音 / [[V:]] 标记）改发语音",
+    "type": "bool",
+    "default": false
+  },
+  "voice_backend": {
+    "description": "语音播放后端：soundpad=APO 注入真实麦克风（默认，不动录音设备、游戏开麦不受影响）；vbcable=虚拟声卡（发送期间临时借用默认录音端）",
+    "type": "string",
+    "default": "soundpad"
+  },
+  "voice_device_key": {
+    "description": "vbcable 后端：播放端设备关键字（soundpad 后端不读，仅作非空校验）",
+    "type": "string",
+    "default": "VB-Audio"
+  },
+  "voice_record_device": {
+    "description": "vbcable 后端：发送期间借用的录音端名",
+    "type": "string",
+    "default": "CABLE Output"
+  },
+  "voice_ffmpeg_dir": {
+    "description": "ffmpeg 所在目录（音频解码/转码用；留空=使用 PATH 里的 ffmpeg）",
+    "type": "string",
+    "default": ""
+  },
+  "voice_marker": {
+    "description": "回复文本里的语音标记（命中整句转语音；火山 TTS 未配置时退化成文字）",
+    "type": "string",
+    "default": "[[voice]]"
+  },
+  "voice_tts_appid": {
+    "description": "火山 TTS appid（[[voice]] 标记用；空=标记失效。凭据在 cmd_config provider_sources 的 volc-tts 段，bridge 侧同源）",
+    "type": "string",
+    "default": ""
+  },
+  "voice_tts_token": {
+    "description": "火山 TTS token（设置页保存后不回显全文）",
+    "type": "string",
+    "default": ""
+  },
+  "voice_tts_voice": {
+    "description": "火山 TTS 音色（复刻音色 S_* 配 seed-icl-2.0）",
+    "type": "string",
+    "default": ""
+  },
+  "voice_tts_resource": {
+    "description": "火山 TTS resource（与音色配套，混用报 55000000）",
+    "type": "string",
+    "default": "seed-icl-2.0"
+  },
+  "soundpad_exe": {
+    "description": "soundpad 后端：Soundpad.exe 路径（-rc 命令行控制用）",
+    "type": "string",
+    "default": ""
+  },
+  "soundpad_appid": {
+    "description": "soundpad 后端：Steam AppID（未运行时经 steam://rungameid 拉起，绕 DRM）",
+    "type": "string",
+    "default": "629520"
+  },
+  "soundpad_voice_file": {
+    "description": "soundpad 后端：每次发送前原子覆盖的固定 mp3 路径（Soundpad 条目引用它，播放即读盘）",
+    "type": "string",
+    "default": ""
+  },
+  "soundpad_title": {
+    "description": "soundpad 后端：库条目 title（按它从 soundlist.spl 现算 1-based 序号，不写死）",
+    "type": "string",
+    "default": "wechat_voice"
+  },
+  "voice_stt_url": {
+    "description": "语音发送失败时的降级转写端点（本地 SenseVoice，OpenAI 兼容 multipart）；失败补发文字，空串=不降级",
+    "type": "string",
+    "default": "http://127.0.0.1:6191/v1/audio/transcriptions"
+  },
+  "fullscreen_defer_enabled": {
+    "description": "全屏/游戏前台时把媒体消息落盘暂存，退出全屏后自动续发（关闭=旧行为，等 10 分钟后丢弃）",
+    "type": "bool",
+    "default": true
+  },
+  "fullscreen_defer_max_min": {
+    "description": "全屏暂存最长分钟数（1-1440，默认 480=8小时）；超时丢弃并 QQ 告警",
+    "type": "int",
+    "default": 480
+  },
+  "fullscreen_confirm_qq_enabled": {
+    "description": "全屏暂存时给主人 QQ 发确认提示，可用 /wxgate send 立刻发或 /wxgate drop 取消",
+    "type": "bool",
+    "default": true
+  },
+  "fullscreen_owner_qq": {
+    "description": "接收确认提示的 QQ 号；留空=读 platform_guard 的 ownerQQ",
+    "type": "string",
+    "default": ""
+  },
+  "fullscreen_qq_platform": {
+    "description": "发送 QQ 确认提示的平台 id（NapCat 默认 napcat-dsh）",
+    "type": "string",
+    "default": "napcat-dsh"
+  },
+  "fullscreen_game_classes": {
+    "description": "按窗口类名识别的全屏游戏（要求覆盖整块显示器；SDL_app 覆盖 CS2）",
+    "type": "list",
+    "default": [
+      "SDL_app",
+      "UnityWndClass",
+      "UnrealWindow",
+      "CryENGINE",
+      "D3D Window"
+    ]
+  },
+  "fullscreen_game_processes": {
+    "description": "前台进程名命中即暂存（窗口化游戏兜底；小写，含 .exe）",
+    "type": "list",
+    "default": [
+      "cs2.exe",
+      "csgo.exe"
+    ]
+  },
+  "text_uia_fallback": {
+    "description": "UIA 控件树为空时，文本发送从单窗路径降级到纯坐标 PostMessage（默认开）",
+    "type": "bool",
+    "default": true,
+    "hint": "关掉则严格只用 UIA 树路径"
+  },
+  "voice_tts_edge_voice": {
+    "description": "火山未配置时回退的 Edge TTS 音色",
+    "type": "string",
+    "default": "zh-CN-XiaoxiaoNeural"
+  },
+  "voice_tts_edge_rate": {
+    "description": "Edge TTS 语速（如 +0% / +10%）",
+    "type": "string",
+    "default": "+0%"
+  }
+}

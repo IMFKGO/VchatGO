@@ -1,0 +1,36 @@
+# 运行态与数据
+data/
+state/
+tests/_tmp/
+tests/fixtures/*.tmp
+
+# 微信 WCDB 运行资产，不随仓库分发
+vendor/AstrWeChat.exe
+vendor/wcdb/
+vendor/wcdb_api.dll
+
+# Python
+__pycache__/
+*.py[cod]
+*.pyo
+.venv/
+venv/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+
+# 显式保留插件自带的 zstandard 二进制后端
+!vendor/pylibs/zstandard/_cffi.*.pyd
+!vendor/pylibs/zstandard/backend_c.*.pyd
+
+# 日志与本地配置
+*.log
+*.token
+.env
+cmd_config.json
+wechat-avatars.json
+wechat-send-failures.json
+wechat-status.json
+
+# 本地维护会话资料（工具/记忆/探针），不随公开仓库分发
+.workbuddy-ai/

@@ -1,0 +1,9 @@
+aiohttp>=3.9
+Pillow>=10
+pywin32>=306
+uiautomation>=2.0
+numpy>=1.26
+cryptography>=42
+colorama>=0.4
+psutil>=5.9
+sounddevice>=0.4
