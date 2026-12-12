@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """WcdbSource：托管 source_wcdb_helper.py 助手进程直读微信 4.x 消息库。
 
-关键机制（2026-11-13 夜间逆向实测，详见 docs/ASTRWECHAT-REVERSE.md §6）：
+关键机制（2026-11-13 夜间逆向实测）：
   * wcdb_api.dll 校验宿主进程映像名——只有叫 AstrWeChat.exe 的进程能开库
     （python.exe 一律 SecurityStatus:2 → open_account -1005；提权/关应用都不影响）。
   * 所以插件在 vendor/ 里放一份改名 python（AstrWeChat.exe，启动时从系统
