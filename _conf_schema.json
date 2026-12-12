@@ -202,9 +202,9 @@
     "default": "wechat_voice"
   },
   "voice_stt_url": {
-    "description": "语音发送失败时的降级转写端点（本地 SenseVoice，OpenAI 兼容 multipart）；失败补发文字，空串=不降级",
+    "description": "已停用（保留字段兼容旧配置）：语音发送失败不再自动转写补发，改为把失败上报由上层用原文补发。此字段当前不生效，可留空。",
     "type": "string",
-    "default": "http://127.0.0.1:6191/v1/audio/transcriptions"
+    "default": ""
   },
   "fullscreen_defer_enabled": {
     "description": "全屏/游戏前台时把媒体消息落盘暂存，退出全屏后自动续发（关闭=旧行为，等 10 分钟后丢弃）",

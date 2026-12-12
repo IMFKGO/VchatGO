@@ -77,7 +77,7 @@ VchatGO 是基于 [AstrWeChat](https://github.com/CMKH1337/Astrwechat) 二次开
 | `sounddevice`（`pip install sounddevice`） | 用 Soundpad / VB-Cable 播放语音时的 Python 音频接口 | 语音气泡不可用；文字/图片/文件不受影响 |
 | ffmpeg | 语音合成/转码 | 语音链路可能在转码阶段失败 |
 | 火山 TTS 凭据 | 想把文字合成语音 | 只能发文字，或回落到 AstrBot 的 `volc-tts` provider |
-| SenseVoice STT 端点 | 语音发送失败后想补发文字 | 失败就保持沉默，不会补文字 |
+| ~~SenseVoice STT 端点~~ | **已停用**：语音失败不再自动转写补发，改为上报失败由上层补原文 | 无需配置；旧配置里留着这个字段也不生效 |
 | NapCat / QQ 适配器 | 全屏暂存时想收 QQ 确认 | 暂存和自动续发仍然可用，只是没有 QQ 提示 |
 | 外部看板 / `status_file` / `message_dir` | 想做外部状态监控和流水 | 插件照常收发，只是没有外部观测 |
 
@@ -100,10 +100,11 @@ git clone https://github.com/IMFKGO/VchatGO.git `
 
 ```text
 vendor/
-  AstrWeChat.exe
   wcdb_api.dll
   wcdb/
 ```
+
+`AstrWeChat.exe` 不用手动放——插件启动时会从系统 Python 3.12 自动复制并改名生成（WCDB DLL 只认这个进程名）。
 
 ### 3. 装 Python 依赖
 
@@ -157,7 +158,7 @@ python -m pip install -r requirements.txt
 
 ![语音设置](docs/assets/settings-voice.png)
 
-已知边界：微信语音气泡依赖微信窗口在前台，发送期间不要抢焦点；失败会按 `voice_stt_url` 降级为文字（如果配置了 SenseVoice）。
+已知边界：微信语音气泡依赖微信窗口在前台，发送期间不要抢焦点。语音发送失败时插件**不会**自动把语音转写成文字补发（转写质量差，容易把乱码当正常回复），而是把失败如实上报，由上层决定用模型原文补发文字。
 
 ## 全屏守门
 
@@ -187,7 +188,7 @@ QQ 确认是选装：不装 NapCat 也能暂存和自动续发，只是收不到
 
 ### WCDB helper 不加载
 
-确认 `vendor/AstrWeChat.exe` 没有被改名，`wcdb_api.dll` 和 `vendor/wcdb/` 完整存在。`wcdb_api.dll` 会校验宿主映像名，直接用普通 `python.exe` 跑 helper 会失败。
+确认系统装了 Python 3.12（插件会据此自动生成 `vendor/AstrWeChat.exe`），且 `wcdb_api.dll` 和 `vendor/wcdb/` 完整存在。`wcdb_api.dll` 会校验宿主映像名，直接用普通 `python.exe` 跑 helper 会失败。
 
 ### 入站没有消息
 
@@ -234,7 +235,7 @@ NOTICE.md                  上游署名与修改声明
 
 - 不提交 `data/`、`state/`、`cmd_config.json`、媒体缓存、头像缓存和日志。
 - 微信数据库、登录态和密钥只留在运行机器上。
-- `vendor/AstrWeChat.exe`、`wcdb_api.dll`、`vendor/wcdb/` 不随仓库分发，公开或分发前必须重新审计许可证和个人标识。
+- `vendor/wcdb_api.dll`、`vendor/wcdb/` 不随仓库分发；`vendor/AstrWeChat.exe` 由插件启动时从本机 Python 生成，也不会进仓库。公开或分发前必须重新审计许可证和个人标识。
 - 微信个人号自动化可能违反平台条款，存在账号受限风险；不要在没有备份的情况下做批量发送测试。
 
 ## 版本
@@ -263,4 +264,4 @@ NOTICE.md                  上游署名与修改声明
 - 分发本插件，或把它作为网络服务的一部分提供给他人使用时，需要按 AGPL-3.0 提供对应源码、保留署名，并说明修改过哪些部分。
 - `vendor/` 中不随仓库分发的运行资产遵循各自许可证。
 
-> AGPL-3.0 的义务不会因为仓库暂时私有而消失。对外提供网络服务前，请先确认源码提供方式和上游署名要求。
+> AGPL-3.0 的义务与仓库是否公开无关。对外提供网络服务前，请先确认源码提供方式和上游署名要求。

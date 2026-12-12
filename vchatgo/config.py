@@ -67,9 +67,9 @@ DEFAULTS: dict[str, Any] = {
     "soundpad_appid": "629520",
     "soundpad_voice_file": "",
     "soundpad_title": "wechat_voice",
-    # 语音发送失败时的降级：本地 SenseVoice（6191）转写 mp3 → 补发文字。
-    # 空串 = 不降级（维持现状，宁可不说）。
-    "voice_stt_url": "http://127.0.0.1:6191/v1/audio/transcriptions",
+    # 已停用（保留字段兼容旧配置）：语音失败不再自动转写补发，
+    # 改为把失败上报由上层用原文补发。此字段当前不生效。
+    "voice_stt_url": "",
     # ── 全屏守门 / 延迟队列（2026-12-02 CS2 抢键鼠事故）────────────────────
     # 媒体/语音在全屏（含 CS2 的 QUNS=2 无边框全屏）时不再等 10 分钟丢消息，
     # 整条消息落盘暂存，退出全屏后自动续发；QQ 确认可让指定条立刻发。
