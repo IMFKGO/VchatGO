@@ -66,6 +66,13 @@ def build_sender(cfg: dict):
             bot_names=cfg.get("bot_nicknames") or [],
             screen_classes=cfg.get("fullscreen_game_classes"),
             screen_processes=cfg.get("fullscreen_game_processes"),
+            # 2026-12-12：补上 voice_sender。send_image 的兜底路径是
+            #   v = getattr(self, "_voice", None); if v is None: return False
+            # postmsg 分支原先没传，_voice 恒为 None → 控件级 Ctrl+V 一旦
+            # 出不了草稿（窗口被压后台、或键鼠闸拦住真实点击那一步），
+            # 图片必然失败，且失败文案只有兜底句「图片未落地」，看不出真因。
+            # single 分支一直有这行，这里是对齐。
+            voice_sender=uia,
         )
         # 2026-11-29：拍一拍要右键头像、点「拍一拍」菜单，窗口必须在屏内。
         # 单独一个 keep_window=False 的发送器：拍之前进屏，finally 里 park，

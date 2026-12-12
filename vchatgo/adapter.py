@@ -684,7 +684,8 @@ class VchatGOAdapter(Platform):
         text = (
             "【微信全屏暂存】" + str(reason or "全屏/游戏前台") + "，已暂存 "
             + str(len(items)) + " 条：\n" + lines + more
-            + "\n打完自动发。要现在发，QQ 回 /wxgate send <ID>；取消回 /wxgate drop <ID>。"
+            + "\n打完自动发。要现在发，QQ 私聊直接回「现在发」就行；"
+            + "只想发某条用 /wxgate send <ID>，取消用 /wxgate drop <ID>。"
         )
         ok = await _notify_qq(self._qq_platform_id(), owner, text)
         log.info("[fullscreen-outbox] QQ 暂存提示 → %s：%s", owner, "ok" if ok else "FAIL")
@@ -855,7 +856,7 @@ class VchatGOAdapter(Platform):
         log.info("[fullscreen-outbox] worker 启动")
         while not self._stopping:
             try:
-                await asyncio.wait_for(self._outbox_wake.wait(), timeout=2.0)
+                await asyncio.wait_for(self._outbox_wake.wait(), timeout=0.5)
                 self._outbox_wake.clear()
             except asyncio.TimeoutError:
                 pass
@@ -893,6 +894,11 @@ class VchatGOAdapter(Platform):
                 # 失败：全屏导致就继续等；其他错误最多重试 3 次。
                 retryable = "全屏" in str(err) or "screen" in str(err).lower()
                 attempts = int(item.get("attempts") or 0)
+                # 2026-12-12：主人已在 QQ 里显式批准（approved）的条目，重试时
+                # **保留授权**。原先这里无条件 approved=False，一次失败就把主人的
+                # 「现在发」作废，之后每轮被键鼠闸静默 continue，主人只看到
+                # 「已确认」却永远收不到消息。授权不因失败而失效。
+                was_approved = bool(item.get("approved")) or str(item.get("status")) == "approved"
                 if retryable or attempts < 3:
                     # 2026-12-05 20:30 主人实测：首轮失败静默 7 分钟（20:30→20:37），
                     # 直到第 3 次失败才发 QQ 提示，主人完全不知道任务没发出去。
@@ -901,9 +907,16 @@ class VchatGOAdapter(Platform):
                         await self._notify_queue(
                             f"{item.get('id')} 首次发送失败：{str(err)[:80]}（正在重试）",
                             force=True)
-                    await self._outbox_set(item, status="pending", approved=False,
+                    # 2026-12-12：重试间隔 10s/120s 太慢，主人要求「1 分钟内发完」。
+                    # 已授权的条目压缩到 2s，普通暂存 5s；连续失败仍退到 30s 防打转。
+                    _gap = 2 if was_approved else 5
+                    if attempts >= 3:
+                        _gap = 30
+                    await self._outbox_set(item,
+                                          status="approved" if was_approved else "pending",
+                                          approved=was_approved,
                                           last_error=str(err)[:300],
-                                          retry_after=time.time() + (10 if attempts < 3 else 120))
+                                          retry_after=time.time() + _gap)
                 else:
                     await self._outbox_set(item, status="failed", approved=False,
                                            last_error=str(err)[:300])

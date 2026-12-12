@@ -507,7 +507,13 @@ def wait_user_idle(idle_sec: float = 1.2, max_wait_sec: float = 4.0,
 
     返回 True=已经安静了 idle_sec；False=等满 max_wait_sec 还在操作，调用方放弃本次。
     只读检测，不注入输入。
+
+    2026-12-12：`FORCE_FULLSCREEN` 已由主人在 QQ 里显式批准时，跳过这道闸。
+    原先 force 只解除全屏限制，`wait_user_idle` 仍会拦住 —— 于是「现在发」
+    被接受、状态改回 pending、每轮静默 continue，主人只看到「已确认」却没消息。
     """
+    if FORCE_FULLSCREEN.get():
+        return True
     deadline = time.time() + max(0.0, max_wait_sec)
     while _idle_seconds() < idle_sec:
         if time.time() >= deadline:
@@ -825,9 +831,16 @@ def restore_owner_window(bot_wxid: str) -> bool:
     for info in windows:
         if info["pid"] == bot_pid:
             continue
+        # 2026-12-12 主人「我把微信最小化后只要一来消息就会把微信切到前台」：
+        # 最小化的窗口 GetWindowRect 返回 (-25600,-25600,-25441,-25573)，
+        # _visible_fraction=0 < 0.2，于是被判成「跑到屏外了」→ ShowWindow 弹回前台。
+        # 而下面那支「健康就跳过」带 not iconic 条件，最小化时反而进不去。
+        # 最小化是用户主动选择的状态，不是异常，必须直接跳过。
+        if info["iconic"]:
+            continue
         rect = list(info["rect"])
         frac = _visible_fraction(rect, virtual)
-        if _owner_rect_health(rect, virtual) and not info["iconic"]:
+        if _owner_rect_health(rect, virtual):
             _write_owner_rect(rect)
             continue
         if frac >= 0.2:
@@ -847,6 +860,6 @@ def restore_owner_window(bot_wxid: str) -> bool:
         native.set_placement(info["hwnd"], pl)
         native.user32.SetWindowPos(info["hwnd"], 0, left, top, right - left, bottom - top,
                                    0x0004 | 0x0010)  # NOZORDER | NOACTIVATE
-        native.user32.ShowWindow(info["hwnd"], 5)  # SW_SHOW
+        native.user32.ShowWindow(info["hwnd"], 4)  # SW_SHOWNOACTIVATE：只显示不激活
         restored = True
     return restored
