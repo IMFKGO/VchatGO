@@ -62,7 +62,8 @@ VchatGO 是基于 [AstrWeChat](https://github.com/CMKH1337/Astrwechat) 二次开
 | Windows 10 / 11 | UIA 和 WCDB helper 的运行环境 | 插件无法运行 |
 | AstrBot `>=4.16,<5` | 宿主、事件总线和 Agent 运行时 | 插件不加载 |
 | 微信 PC 4.x，机器人账号已登录 | 本地库和发送窗口 | 无消息可读，也无法发送 |
-| `vendor/AstrWeChat.exe`、`vendor/wcdb_api.dll`、`vendor/wcdb/` | WCDB helper 运行资产 | 无法开库；仓库不随附，需从上游 AstrWeChat 发布包准备 |
+| `vendor/wcdb_api.dll`、`vendor/wcdb/` | WCDB 原生库 | 无法开库；仓库不随附，需从上游 AstrWeChat 发布包准备 |
+| Python 3.12（系统已安装） | 启动时自动复制为 `vendor/AstrWeChat.exe`（WCDB DLL 只认这个进程名），无需手动准备 | 找不到 Python312 时无法生成 helper |
 | `requirements.txt` 中的 Python 依赖 | `pywin32`、`uiautomation`、`Pillow` 等 | 插件导入或发送失败 |
 | 至少一个 `sessions` 白名单会话 | 告诉插件要接哪些私聊/群 | 入站为空，设置页显示 0 个会话 |
 
@@ -73,6 +74,7 @@ VchatGO 是基于 [AstrWeChat](https://github.com/CMKH1337/Astrwechat) 二次开
 | WeFlow 5031 | 想要 SSE 回退或图片下载 | 只用 WCDB 也能跑；WCDB 故障时没有第二路 |
 | Soundpad（Steam） | 想发语音，默认后端 | 语音气泡不可用；文字不受影响 |
 | VB-Cable | Soundpad 不可用时的备选语音后端 | 语音气泡不可用；文字不受影响 |
+| `sounddevice`（`pip install sounddevice`） | 用 Soundpad / VB-Cable 播放语音时的 Python 音频接口 | 语音气泡不可用；文字/图片/文件不受影响 |
 | ffmpeg | 语音合成/转码 | 语音链路可能在转码阶段失败 |
 | 火山 TTS 凭据 | 想把文字合成语音 | 只能发文字，或回落到 AstrBot 的 `volc-tts` provider |
 | SenseVoice STT 端点 | 语音发送失败后想补发文字 | 失败就保持沉默，不会补文字 |

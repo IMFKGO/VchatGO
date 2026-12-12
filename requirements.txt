@@ -6,4 +6,4 @@ numpy>=1.26
 cryptography>=42
 colorama>=0.4
 psutil>=5.9
-sounddevice>=0.4
+# sounddevice>=0.4  # 选装：仅语音播放需要；缺失时文字/图片/文件照常工作
