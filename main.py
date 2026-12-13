@@ -8,8 +8,10 @@ import 即完成适配器注册（adapter.py 顶部的 @register_platform_adapte
 from __future__ import annotations
 
 from collections import deque
+import os
 import re
 import time
+from pathlib import Path
 
 from astrbot.api import logger
 from astrbot.api.star import Context, Star
@@ -30,10 +32,11 @@ from .vchatgo.webapi import VchatGOWebAPI
 _LOG_TAGS = ("[wcdb]", "[adapter]", "[weflow]", "[vchatgo]", "[status]", "[wechat]")
 
 _GATE_HELP = (
-    "微信全屏暂存：\n"
+    "微信暂存队列：\n"
+    "直接说「发吧」「现在发」「第 3 条别发了」都行，不用记命令。\n"
     "/wxgate list  查看待发\n"
-    "/wxgate send <ID|all>  确认并立刻发（会短暂借前台）\n"
-    "/wxgate drop <ID|all>  取消暂存\n"
+    "/wxgate send <序号|all>  立刻发\n"
+    "/wxgate drop <序号|all>  取消\n"
     "屏幕空闲时队列会自动发送，不需要确认。"
 )
 
@@ -334,12 +337,13 @@ class VchatGOPlugin(Star):
         yield ("表情发出去了。" if ok else "没发成：") + msg
 
     # ── 全屏暂存：QQ 确认/取消（2026-12-02）─────────────────────────────────
-    async def _send_qq_message(self, platform_id: str, session_id: str, text: str) -> bool:
-        """给主人 QQ 发确认提示；只走 AstrBot 已登录的平台实例。"""
+    async def _send_qq_message(self, platform_id: str, session_id: str, text: str,
+                               images: list | None = None) -> bool:
+        """给主人 QQ 发确认提示；有暂存媒体时把图片一并附上，不显示文件名。"""
         if not session_id:
             return False
         try:
-            from astrbot.api.message_components import Plain
+            from astrbot.api.message_components import Image, Plain
             from astrbot.core.message.message_event_result import MessageChain
             from astrbot.core.platform.message_session import MessageSession
             from astrbot.core.platform.message_type import MessageType
@@ -356,8 +360,16 @@ class VchatGOPlugin(Star):
             return False
         try:
             session = MessageSession(platform_id, MessageType.FRIEND_MESSAGE, session_id)
-            await inst.send_by_session(session, MessageChain(chain=[Plain(text=text)]))
-            logger.info("[vchatgo] 已通过 %s 给 %s 发暂存提示", platform_id, session_id)
+            chain = [Plain(text=text)]
+            for p in (images or [])[:4]:
+                try:
+                    if os.path.isfile(p):
+                        chain.append(Image.fromFileSystem(p))
+                except Exception as exc:  # noqa: BLE001 单张图失败不影响清单
+                    logger.warning("[vchatgo] 暂存图片附上失败 %s：%s", p, exc)
+            await inst.send_by_session(session, MessageChain(chain=chain))
+            logger.info("[vchatgo] 已通过 %s 给 %s 发暂存提示（含 %d 张媒体）",
+                        platform_id, session_id, len(chain) - 1)
             return True
         except Exception as exc:  # noqa: BLE001
             logger.warning("[vchatgo] QQ 暂存提示发送失败：%s", exc)
@@ -375,6 +387,33 @@ class VchatGOPlugin(Star):
         if sender != owner:
             return False, "只允许主人确认。"
         return True, ""
+
+    # 2026-12-09：主人不想打 /wxgate send <ID>。私聊直接说「现在发」即可。
+    # 2026-12-13：正则只是快速通道（不吃 LLM、零延迟），根本解法是下面的
+    # llm_tool「wechat_outbox」——主人怎么说都由模型判断意图，别名不再穷举。
+    @filter.regex(
+        r"^(现在发|现在就发|立刻发|马上发|立即发|全部发|都发了吧|"
+        r"发吧|发呗|发|都发|全发|发出去吧?|发了吧|"
+        r"把暂存(的)?(都)?发了?|把暂存的?发出去)$"
+    )
+    async def wxgate_natural_send(self, event: AstrMessageEvent):
+        """主人私聊说「现在发」= /wxgate send all；队列空时不打扰。"""
+        try:
+            from astrbot.core.platform.message_type import MessageType
+            if event.get_message_type() != MessageType.FRIEND_MESSAGE:
+                return
+        except Exception:  # noqa: BLE001
+            return
+        ok_owner, _why = self._gate_owner_ok(event)
+        if not ok_owner:
+            return
+        ad = adapter._CURRENT_ADAPTER
+        if ad is None or not list(getattr(ad, "_outbox_items", []) or []):
+            # 平时没有暂存队列时，「现在发」就是普通聊天，别抢话
+            return
+        event.stop_event()
+        _ok, msg = await ad.deferred_confirm("all")
+        yield event.plain_result(msg)
 
     @filter.command("wxgate", alias={"wx门", "微信门"})
     async def wxgate(self, event: AstrMessageEvent):
@@ -419,6 +458,51 @@ class VchatGOPlugin(Star):
             yield event.plain_result(msg)
             return
         yield event.plain_result(_GATE_HELP)
+
+    @filter.llm_tool(name="wechat_outbox")
+    async def llm_wechat_outbox(self, event: AstrMessageEvent,
+                                action: str = "send", target: str = "all"):
+        """操作微信全屏暂存队列（主人在 QQ 私聊发的待发消息清单）。
+
+        什么时候用：主人看到「【微信暂存】… 条待发」的提示后，用自然语言要求
+        立刻发送、取消、或查看这些消息。例如「发吧」「把那几条发了」「现在就发」、
+        「第 3 条别发了」「取消图片那条」「看看还压着几条」。主人明确表达了
+        对暂存消息的处置意图才调，别平时自作主张扫队列。
+
+        Args:
+            action(string): send=立即发送；drop=取消丢弃；list=只查看清单。
+            target(string): all=全部；也可填清单里的序号（如 "3" 或 "第3条"），
+                            或内容片段（如 "图片"、"梗"）来选中单条。
+        """
+        ok_owner, why = self._gate_owner_ok(event)
+        if not ok_owner:
+            yield why
+            return
+        ad = adapter._CURRENT_ADAPTER
+        if ad is None:
+            yield "微信适配器没在跑，暂存队列不可用。"
+            return
+        act = str(action or "send").strip().casefold()
+        spec = str(target or "all").strip()
+        if act in ("list", "查看", "状态", "看看", "status"):
+            yield await ad.deferred_list()
+            return
+        # 内容片段 → 序号：让「取消图片那条」也能落地
+        if spec and spec.casefold() not in ("all", "全部", "*") and not re.fullmatch(
+                r"(?:第)?\s*\d+\s*(?:条|个)?", spec):
+            active = ad._active_outbox()
+            hits = [i for i in active if spec in str(i.get("text") or "")
+                    or any(spec in str(Path(str(p)).name) for p in
+                           (i.get("images") or []) + (i.get("files") or []))]
+            if hits:
+                spec = str(hits[0].get("id") or "")
+            elif len(active) == 1:
+                spec = str(active[0].get("id") or "")
+        if act in ("drop", "cancel", "取消", "删", "删除", "别发", "不发"):
+            ok, msg = await ad.deferred_drop(spec or "all")
+        else:
+            ok, msg = await ad.deferred_confirm(spec or "all")
+        yield msg
 
     def _platform_cfg(self) -> dict:
         try:

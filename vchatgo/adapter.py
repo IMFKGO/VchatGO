@@ -52,15 +52,21 @@ def set_qq_notifier(fn) -> None:
     _QQ_NOTIFIER = fn
 
 
-async def _notify_qq(platform_id: str, session_id: str, text: str) -> bool:
+async def _notify_qq(platform_id: str, session_id: str, text: str,
+                     images: list | None = None) -> bool:
     if _QQ_NOTIFIER is None:
         log.warning("[fullscreen-outbox] QQ 通知器未注入，跳过确认提示")
         return False
     try:
-        return bool(await _QQ_NOTIFIER(platform_id, session_id, text))
+        return bool(await _QQ_NOTIFIER(platform_id, session_id, text, images or []))
+    except TypeError:  # 兼容旧版三参数通知器
+        try:
+            return bool(await _QQ_NOTIFIER(platform_id, session_id, text))
+        except Exception as exc:  # noqa: BLE001
+            log.warning("[fullscreen-outbox] QQ 通知失败：%s", exc)
     except Exception as exc:  # noqa: BLE001
         log.warning("[fullscreen-outbox] QQ 通知失败：%s", exc)
-        return False
+    return False
 
 # 出站最后一道兜底：桥的暗号解析没跑到时，绝不能让 [[STICKER:卖萌]] 这种
 # 控制标记原样进微信。只认已知暗号名，不碰普通方括号文本。
@@ -729,11 +735,23 @@ class VchatGOAdapter(Platform):
         text = " ".join(str(text or "").split())
         return text[:limit] + ("…" if len(text) > limit else "")
 
-    def _outbox_line(self, item: dict) -> str:
+    def _outbox_line(self, item: dict, seq: int = 0) -> str:
+        """给人看的清单行：序号、目标、内容，不塞内部 ID / 文件名 / 参数。"""
         media = self._media_names(item)
         preview = self._preview_text(item.get("text") or "")
-        body = "、".join(media[:3]) or (preview or "空内容")
-        return f"{item.get('id')} → {item.get('target') or item.get('contact')} | {body}"
+        target = str(item.get("target") or item.get("contact") or "")
+        if media:
+            kinds = []
+            for name in media[:3]:
+                ext = Path(str(name)).suffix.lower()
+                kinds.append("图片" if ext in (".jpg", ".jpeg", ".png", ".gif", ".webp")
+                             else "语音" if ext in (".mp3", ".wav", ".silk", ".amr")
+                             else "文件")
+            body = "、".join(kinds) + ("（含文字）" if preview else "")
+        else:
+            body = preview or "空内容"
+        prefix = f"{seq}. " if seq else ""
+        return f"{prefix}{target}｜{body}"
 
     async def _notify_queue(self, reason: str, force: bool = False) -> None:
         if not self._cfg_bool("fullscreen_confirm_qq_enabled", True):
@@ -749,15 +767,42 @@ class VchatGOAdapter(Platform):
         items = list(self._outbox_items)
         if not items:
             return
-        lines = "\n".join(self._outbox_line(i) for i in items[:5])
-        more = f"\n还有 {len(items) - 5} 条…" if len(items) > 5 else ""
+        # 2026-12-13 主人定调：清单要「专业但不等于日志」。
+        # 保留时间/目标/状态/序号这些能据以决策的信息；去掉 wxg- 内部 ID、
+        # 文件名哈希、quns/game-class 这类机器参数。图片不再写文件名，直接随消息附上。
+        shown = items[:5]
+        lines = []
+        for seq, i in enumerate(shown, 1):
+            ts = ""
+            try:
+                ts = time.strftime("%H:%M", time.localtime(float(i.get("created") or 0)))
+            except Exception:  # noqa: BLE001
+                pass
+            status = {"approved": "已确认", "sending": "发送中", "failed": "失败"}.get(
+                str(i.get("status")), "待发")
+            lines.append(f"{ts} [{status}] " + self._outbox_line(i, seq))
+        more = f"\n… 另有 {len(items) - 5} 条" if len(items) > 5 else ""
+        reason_text = str(reason or "全屏/游戏前台")
+        if "game-class=" in reason_text:
+            cls = reason_text.split("game-class=", 1)[1].split("+", 1)[0]
+            reason_text = f"全屏游戏（{cls}）"
         text = (
-            "【微信全屏暂存】" + str(reason or "全屏/游戏前台") + "，已暂存 "
-            + str(len(items)) + " 条：\n" + lines + more
-            + "\n打完自动发。要现在发，QQ 私聊直接回「现在发」就行；"
-            + "只想发某条用 /wxgate send <ID>，取消用 /wxgate drop <ID>。"
+            f"【微信暂存】{reason_text}，{len(items)} 条待发\n"
+            + "\n".join(lines) + more
+            + "\n打完自动发；想现在就发，直接说一声即可。"
         )
-        ok = await _notify_qq(self._qq_platform_id(), owner, text)
+        # 图片/文件随通知一并发出（最多 4 个），让主人看见内容而不是一串文件名
+        media_paths = []
+        for i in shown:
+            for p in (i.get("images") or []) + (i.get("files") or []):
+                if p and Path(str(p)).is_file():
+                    media_paths.append(str(p))
+            for v in i.get("voices") or []:
+                p = str((v or {}).get("path") or "")
+                if p and Path(p).is_file():
+                    media_paths.append(p)
+        ok = await _notify_qq(self._qq_platform_id(), owner, text,
+                               media_paths[:4] or None)
         log.info("[fullscreen-outbox] QQ 暂存提示 → %s：%s", owner, "ok" if ok else "FAIL")
 
     async def _outbox_save_locked(self) -> None:
@@ -1115,22 +1160,30 @@ class VchatGOAdapter(Platform):
         if not active:
             return "微信暂存队列为空。"
         state = self._screen_state()
-        lines = [
-            f"微信暂存 {len(active)} 条；屏幕：{'忙' if state.get('busy') else '空闲'}（{state.get('reason')}）"
-        ]
-        for item in active[:10]:
+        lines = [f"微信暂存 {len(active)} 条；屏幕：{'忙' if state.get('busy') else '空闲'}"]
+        for seq, item in enumerate(active[:10], 1):
             status = {"pending": "待发", "approved": "已确认", "sending": "发送中",
                       "failed": "失败"}.get(str(item.get("status")), str(item.get("status")))
-            lines.append(f"{item.get('id')} [{status}] {self._outbox_line(item)}")
+            lines.append(f"[{status}] " + self._outbox_line(item, seq))
         if len(active) > 10:
-            lines.append(f"还有 {len(active) - 10} 条…")
-        lines.append("发送：/wxgate send <ID|all>；取消：/wxgate drop <ID|all>")
+            lines.append(f"… 另有 {len(active) - 10} 条")
         return "\n".join(lines)
+
+    def _active_outbox(self) -> list[dict]:
+        return [i for i in self._outbox_items
+                if str(i.get("status")) in ("pending", "approved", "sending", "failed")]
 
     def _select_outbox(self, spec: str) -> list[dict]:
         spec = str(spec or "").strip()
         if spec.casefold() in ("all", "全部", "*"):
             return [i for i in self._outbox_items if str(i.get("status")) in ("pending", "approved", "failed")]
+        # 2026-12-13：清单改成人看的序号，选择也认序号（「发第 3 条」）。
+        # ID 仍保留向后兼容，/wxgate send wxg-... 照用。
+        m = re.search(r"(?:第)?\s*(\d+)\s*(?:条|个)?", spec)
+        if m and re.fullmatch(r"(?:第)?\s*\d+\s*(?:条|个)?", spec):
+            active = self._active_outbox()
+            n = int(m.group(1))
+            return [active[n - 1]] if 1 <= n <= len(active) else []
         return [i for i in self._outbox_items if str(i.get("id")) == spec]
 
     async def deferred_confirm(self, spec: str = "all") -> tuple[bool, str]:
