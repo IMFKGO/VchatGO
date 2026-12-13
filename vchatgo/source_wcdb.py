@@ -160,6 +160,11 @@ class WcdbSource:
         self._sessions_fut: asyncio.Future | None = None
         self._contacts_fut: asyncio.Future | None = None
         self._contacts_lock = asyncio.Lock()
+        # 2026-12-13：history 只读查询。stdout 是所有事件共用的一条流，
+        # 必须靠 req_id 配对，否则同时两条在飞就串包。
+        self._history_fut: asyncio.Future | None = None
+        self._history_req_id = ""
+        self._history_lock = asyncio.Lock()
 
     # ── 助手进程 ────────────────────────────────────────────────────────────
     def _ensure_helper_exe(self) -> Path:
@@ -338,6 +343,26 @@ class WcdbSource:
             elif kind == "contacts":
                 if self._contacts_fut and not self._contacts_fut.done():
                     self._contacts_fut.set_result(obj.get("items") or [])
+            elif kind == "history":
+                # 2026-12-13：req_id 必须与等待中的一致才配对。串包的典型场景是
+                # 上一条超时后回包才到，若只按 type 配对会把旧结果交给新请求。
+                rid = str(obj.get("req_id") or "")
+                if self._history_fut and not self._history_fut.done():
+                    if rid and rid == self._history_req_id:
+                        if int(obj.get("rc") or 0) != 0:
+                            self._history_fut.set_exception(
+                                SourceUnavailable(
+                                    f"读历史失败：{str(obj.get('error') or obj.get('rc'))[:120]}"))
+                        else:
+                            self._history_fut.set_result(obj.get("items") or [])
+                    else:
+                        obs.failure(
+                            "helper", "HISTORY_REQ_MISMATCH",
+                            f"回包 req_id={rid[:24]} 与等待中 {self._history_req_id[:24]} 不一致",
+                            retryable=False,
+                            got=rid[:40], want=self._history_req_id[:40])
+                        log.warning("[wcdb] history 回包 req_id 不匹配，丢弃：got=%s want=%s",
+                                    rid[:24], self._history_req_id[:24])
             elif kind == "recall":
                 self._note_recall(obj)
 
@@ -502,6 +527,40 @@ class WcdbSource:
             raise SourceUnavailable("读取会话列表超时（助手可能正在开库或轮询卡住）") from None
         finally:
             self._sessions_fut = None
+
+    async def fetch_history(self, session: str, limit: int = 30,
+                            timeout: float = 8.0) -> list[dict]:
+        """按会话拉最近 N 条历史（只读，不影响轮询与去重）。
+
+        2026-12-13：助手要能回头确认「刚才那句原话」「上一条谁发的」。
+        返回按 ts 升序，非文本 content 是占位（`[图片]` 等），不解密不落盘。
+        """
+        if not (self._proc and self._proc.returncode is None):
+            raise SourceUnavailable("WCDB 助手未运行（源可能处于回退/停止状态）")
+        sid = str(session or "").strip()
+        if not sid:
+            return []
+        try:
+            n = max(1, min(200, int(limit or 30)))
+        except (TypeError, ValueError):
+            n = 30
+        async with self._history_lock:
+            loop = asyncio.get_running_loop()
+            rid = f"h-{int(time.time() * 1000)}-{id(self) & 0xFFFF}"
+            self._history_req_id = rid
+            self._history_fut = loop.create_future()
+            try:
+                payload = json.dumps({"cmd": "history", "session": sid,
+                                      "limit": n, "req_id": rid},
+                                     ensure_ascii=False)
+                self._proc.stdin.write((payload + "\n").encode("utf-8"))
+                await self._proc.stdin.drain()
+                return await asyncio.wait_for(self._history_fut, timeout=timeout)
+            except asyncio.TimeoutError:
+                raise SourceUnavailable(f"读历史超时（{n} 条，{timeout:.0f}s）") from None
+            finally:
+                self._history_fut = None
+                self._history_req_id = ""
 
     # ── 语音 ────────────────────────────────────────────────────────────────
     def _voice_db(self):

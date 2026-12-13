@@ -104,7 +104,9 @@ elif isinstance(cmd, dict) and cmd.get("cmd") == "history":
    `type=history`、`req_id=t1`、`items` 长度 ≤ 10 且按 ts 升序。
 2. 群会话（`@chatroom`）同样能取到，`sender` 是成员 wxid 而非群 id。
 3. `limit=999` 时实际返回 ≤ 200，且不报错。
-4. `session` 不存在时返回 `rc != 0`、`items == []`，**进程不退出**。
+4. `session` 不存在时返回 `rc == 0`、`items == []`（**已实测：DLL 把不存在的表
+   当空结果，不报错**），进程不退出。调用方按「空列表」处理即可，不要依赖错误码
+   判断会话是否存在——要判存在性用 `sessions` 命令。
 5. 连续两条 history（`req_id` 不同）都能各自配对正确，不串包。
 6. 命令处理期间轮询照常工作：`history` 之后仍能收到新的 `messages` 事件。
 7. 缺 `req_id` 时返回 `rc != 0` 并提示缺字段，不静默当成功。
@@ -122,14 +124,26 @@ elif isinstance(cmd, dict) and cmd.get("cmd") == "history":
    抽帧是宿主 `source_wcdb.py` 的事，helper 只管把消息行原样读出来。
 5. **不要改 `stop` 语义**，也不要在 history 分支里 `return` 掉主循环。
 
-## 宿主侧配套（另一个人做，本文不含实现）
+## 宿主侧配套（已实现）
 
-`vchatgo/source_wcdb.py` 需要：
+`vchatgo/source_wcdb.py`：
 
-- `_history_fut` + `req_id` 校验，仿照现有 `_sessions_fut` / `_contacts_fut` 的写法；
-- `_read_loop` 里加 `elif kind == "history":` 分支；
-- 对外暴露 `async def fetch_history(session, limit) -> list[dict]`；
-- 超时（建议 8s）与 `SourceUnavailable` 复用现有异常。
+- `_history_fut` / `_history_req_id` / `_history_lock`，仿照 `_sessions_fut`；
+- `_read_loop` 里 `elif kind == "history":` 分支，**校验 req_id**，不匹配则丢弃并记
+  `obs.failure("helper", "HISTORY_REQ_MISMATCH", ...)`；
+- 对外 `async def fetch_history(session, limit=30, timeout=8.0) -> list[dict]`，
+  失败抛 `SourceUnavailable`。
+
+实测（真 helper + 真库，2026-12-13）：
+
+| 项 | 结果 |
+|---|---|
+| 正常返回 8 条 | 0.44s，ts 升序，req_id 用完即清 |
+| `limit=999` | 返回 200 条 |
+| 空 session | `[]`，不报错 |
+| 不存在的 session | `rc=0` + `[]`（DLL 行为，非错误） |
+| 并发两条（3 条 / 6 条） | 各自配对正确，不串包 |
+| history 后轮询 | helper 存活，读循环未受影响 |
 
 ## 怎么自测（不依赖 AstrBot 跑起来）
 
