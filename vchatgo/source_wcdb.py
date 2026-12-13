@@ -149,6 +149,9 @@ class WcdbSource:
         # 2026-12-13：视频补投队列。消息到达时 mp4 往往还没落盘（要点开播放
         # 才有），DLL 恒返回 {}；等落盘后再补投，窗口 60 分钟、10s 一跳。
         self._video_retry: list[dict] = []
+        # 2026-12-13：补投成功后通知 adapter 放行扣住的原消息，
+        # 避免原消息先答「看不见」、补投画面后到又答「看见了」。
+        self._video_watch_callbacks: dict[str, object] = {}
         # 2026-11-26 审计 WF-09：图片落盘等待从读取循环里挪出来，走独立队列
         self._image_queue: asyncio.Queue | None = None
         self._image_backlog_warned = 0.0
@@ -873,7 +876,8 @@ class WcdbSource:
     _VIDEO_RETRY_WINDOW_SEC = 120
     _VIDEO_RETRY_TICK_SEC = 10.0
 
-    def request_video_watch(self, session: str, svrid: str = "") -> None:
+    def request_video_watch(self, session: str, svrid: str = "",
+                             on_done=None) -> None:
         """主人指定要看视频：把被引用的那条视频消息放进按需补投队列。
 
         点击气泡后微信才落 mp4，这里给 2 分钟窗口让补投循环发现它。
@@ -912,6 +916,12 @@ class WcdbSource:
                 "media_md5": md5, "media_disk_md5": md5, "media_sec": 0}
         self._queue_video_retry(item)
         log.info("[wcdb] 按需视频入队：session=%s md5=%s", session[-20:], md5[:12] or "-")
+        if on_done is not None and md5:
+            self._video_watch_callbacks[md5] = on_done
+
+    def pop_video_watch_callback(self, md5: str):
+        """取走并删除该视频的补投完成回调。"""
+        return self._video_watch_callbacks.pop(md5, None)
 
     def _queue_video_retry(self, item: dict) -> None:
         if len(self._video_retry) >= 50:
@@ -967,6 +977,15 @@ class WcdbSource:
                     self._video_retry.remove(rec)
                     log.info("[wcdb] 视频补解成功，补投 svr=%s（9 帧拼图）", mid[-18:])
                     await self.emit(abm)
+                    # 原消息被 adapter 扣住等这一刻；现在画面已进上下文，放行它。
+                    cb = self.pop_video_watch_callback(str(disk_md5 or ""))
+                    if callable(cb):
+                        try:
+                            res = cb()
+                            if asyncio.iscoroutine(res):
+                                await res
+                        except Exception:  # noqa: BLE001
+                            log.exception("[wcdb] 视频补投回调异常")
 
     @staticmethod
     def _find_video_on_disk(md5: str, account_dir: str) -> str:

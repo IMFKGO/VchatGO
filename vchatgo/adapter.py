@@ -328,6 +328,9 @@ class VchatGOAdapter(Platform):
         self._recall_queue: list[dict] = []
         self._recall_task = None
         self._bg_tasks: set = set()
+        # 2026-12-13：命中「要看视频」时扣住原消息，等补投画面进上下文再提交，
+        # 否则旧请求先答「看不见」、补投后到又答「看见了」，自相矛盾。
+        self._held_video_events: dict[str, object] = {}
         # 2026-11-27 审计 WF-15：这两个缓存原来只增不减——_send_names 按会话 id
         # 存显示名、_owner_senders 按 (主人号, hwnd) 存发送器；会话和窗口长期变化时
         # 会单调增长，旧发送器持有的 UIA/窗口资源也一直不释放。
@@ -477,14 +480,37 @@ class VchatGOAdapter(Platform):
         except Exception:  # noqa: BLE001
             pass
         # 2026-12-13 主人定调：只有「有人指定鱼要看这个视频」时才触发下载。
-        # 条件：引用了视频（quote.type=43），或本条自己的话里点名要看视频。
         # 触发后微信把 mp4 落盘，source 的按需补投会抽 9 帧再补一条消息。
+        # 原消息先扣住，等补投画面进上下文再一起提交（超时或点击失败则放行）。
+        held = False
         try:
             if self._wants_video(raw, abm.message_str):
-                asyncio.create_task(self._request_video_download(raw, tid))
+                self._held_video_events[tid] = event
+                held = True
+                task = asyncio.create_task(self._request_video_download(raw, tid))
+                self._bg_tasks.add(task)
+                task.add_done_callback(self._bg_tasks.discard)
         except Exception:  # noqa: BLE001 按需视频不能影响正常入站
             log.exception("[adapter] 按需视频触发异常")
-        self.commit_event(event)
+        if not held:
+            self.commit_event(event)
+        else:
+            asyncio.create_task(self._held_video_timeout(tid))
+
+    async def _held_video_timeout(self, tid: str, wait: float = 90.0) -> None:
+        """扣住的原消息兜底：90 秒内没等到补投就放行，不能把消息吞掉。"""
+        await asyncio.sleep(wait)
+        self._release_held_video(tid, "timeout")
+
+    def _release_held_video(self, tid: str, why: str = "done") -> None:
+        ev = self._held_video_events.pop(tid, None)
+        if ev is None:
+            return
+        log.info("[adapter] 放行扣住的原视频消息 trace=%s why=%s", tid, why)
+        try:
+            self.commit_event(ev)
+        except Exception:  # noqa: BLE001
+            log.exception("[adapter] 放行扣住消息失败")
 
     @staticmethod
     def _wants_video(raw: dict, text: str) -> bool:
@@ -511,12 +537,16 @@ class VchatGOAdapter(Platform):
         log.info("[adapter] 按需视频下载：ok=%s why=%s session=%s", ok, why, session[-20:])
         obs.event("adapter", "video_download_click", trace=tid,
                   session=session[-24:], ok=bool(ok), why=str(why)[:120])
-        if ok and self.source is not None:
-            fn = getattr(self.source, "request_video_watch", None)
-            if callable(fn):
-                quote = raw.get("quote") if isinstance(raw.get("quote"), dict) else {}
-                svrid = str(quote.get("svrid") or "")
-                fn(session, svrid)
+        if not ok or self.source is None:
+            self._release_held_video(tid, "click_failed")
+            return
+        fn = getattr(self.source, "request_video_watch", None)
+        if not callable(fn):
+            self._release_held_video(tid, "no_source")
+            return
+        quote = raw.get("quote") if isinstance(raw.get("quote"), dict) else {}
+        svrid = str(quote.get("svrid") or "")
+        fn(session, svrid, on_done=lambda: self._release_held_video(tid, "video_ready"))
 
     # ── 生命周期 ────────────────────────────────────────────────────────────
     async def run(self):
