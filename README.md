@@ -12,7 +12,11 @@
   <img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="license AGPL-3.0">
 </p>
 
-VchatGO 是基于 [AstrWeChat](https://github.com/CMKH1337/Astrwechat) 二次开发的 AstrBot 微信平台适配器。它在 Windows 上读取微信 4.x 本地库，把私聊和群聊送进 AstrBot；回复再通过 Windows UI Automation 发回微信。**不碰微信协议，不额外跑 OneBot Bridge，不需要 Electron 配置端。**
+你的微信交给 AI 来聊，而你照常干自己的事。
+
+VchatGO 把本机微信接进 AstrBot：AI 能像真人一样收发消息，图片、文件、语音、拍一拍、撤回都不在话下。关键是它不打扰你——不 hook、不注入，封号风险低；回复时窗口停在屏幕外，不抢键鼠，打游戏、写文档、看视频都不会被打断。
+
+受 NapCat 生态启发。跟随微信 4.x 版本适配。
 
 ![设置页概览](docs/assets/settings-overview.png)
 
@@ -24,7 +28,8 @@ VchatGO 是基于 [AstrWeChat](https://github.com/CMKH1337/Astrwechat) 二次开
 - [配置地图](#配置地图)
 - [语音链路](#语音链路)
 - [全屏守门](#全屏守门)
-- [和上游有什么不同](#和上游有什么不同)
+- [技术实现](#技术实现)
+- [版本适配是怎么做到的](#版本适配是怎么做到的)
 - [常见问题](#常见问题)
 - [项目结构](#项目结构)
 - [数据与安全](#数据与安全)
@@ -172,17 +177,26 @@ python -m pip install -r requirements.txt
 
 QQ 确认是选装：不装 NapCat 也能暂存和自动续发，只是收不到确认提示。
 
-## 和上游有什么不同
+## 技术实现
 
-上游 AstrWeChat 是 Electron 桌面程序 + 独立 Python Bridge + OneBot v11 反向 WebSocket。VchatGO 保留本地数据读取、SSE 推送和 UIA 发送能力，但改成 AstrBot 原生插件：
+上游 AstrWeChat 是 Electron 桌面程序 + 独立 Python Bridge + OneBot v11 反向 WebSocket。VchatGO 受其启发，但改成 AstrBot 原生插件：
 
-- 直接注册 `weixin_vchatgo`，通过 `commit_event` 进入 AstrBot 事件总线，不再额外跑 OneBot Bridge。
-- 入站以 WCDB 直读为主源，WeFlow SSE 为回退。
-- 出站提供 `single`、`postmsg`、`legacy` 三种后端。
-- 补了 trace、死信、指标、回放 CLI 和离线 golden case。
-- 补了 Soundpad APO、VB-Cable 语音后端和 8 分区设置页。
+- **入站**：WCDB 直读微信 4.x 本地库（WeFlow SSE 作回退），私聊群聊、引用、图片、文件、语音都能拿到。不修改客户端，不碰私有协议。
+- **出站**：Windows UI Automation 操作微信窗口发送文本、图片、文件和语音，不往微信进程注入任何代码。全屏游戏时消息落盘暂存，退出后按原顺序续发。
+- **接入**：注册 `weixin_vchatgo`，通过 `commit_event` 进入 AstrBot 事件总线，不再额外跑 OneBot Bridge。提供 `single`、`postmsg`、`legacy` 三种后端。
+- **可观测**：补了 trace、死信、指标、回放 CLI 和离线 golden case，以及 Soundpad APO、VB-Cable 语音后端和 8 分区设置页。
 
 没有搬过来的部分：Electron 配置界面、OneBot Bridge 进程、安装器和上游自带的回复策略层。
+
+## 版本适配是怎么做到的
+
+微信每次更新都会改内部布局。VchatGO 不靠写死的地址硬扛，而是三层兜底：
+
+- **动态扫描**：启动时扫描 `Weixin.dll`，按字节码特征定位无障碍 gate，不依赖固定偏移。
+- **验证回滚**：写入候选地址后检查 mmui 控件树是否真的出现；失败就回滚、换下一个候选，不会把客户端改坏。
+- **按版本缓存**：验证通过的地址按 DLL 身份（版本 / 大小 / 时间戳）缓存，下次直接复用；扫描失败才退回已知版本表。
+
+目标是让大部分微信更新后自动恢复，只在特征码本身被改动时才需要人工重采。
 
 ## 常见问题
 
