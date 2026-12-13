@@ -773,14 +773,11 @@ class VchatGOAdapter(Platform):
         shown = items[:5]
         lines = []
         for seq, i in enumerate(shown, 1):
-            ts = ""
-            try:
-                ts = time.strftime("%H:%M", time.localtime(float(i.get("created") or 0)))
-            except Exception:  # noqa: BLE001
-                pass
+            # 2026-12-13 主人：不要时间。这是入队时刻，不代表会那时发，
+            # 写上去反而误导「到点会发」。
             status = {"approved": "已确认", "sending": "发送中", "failed": "失败"}.get(
                 str(i.get("status")), "待发")
-            lines.append(f"{ts} [{status}] " + self._outbox_line(i, seq))
+            lines.append(f"[{status}] " + self._outbox_line(i, seq))
         more = f"\n… 另有 {len(items) - 5} 条" if len(items) > 5 else ""
         reason_text = str(reason or "全屏/游戏前台")
         if "game-class=" in reason_text:
