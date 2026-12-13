@@ -873,25 +873,29 @@ class WcdbSource:
     _VIDEO_RETRY_WINDOW_SEC = 120
     _VIDEO_RETRY_TICK_SEC = 10.0
 
-    def request_video_watch(self, session: str) -> None:
-        """主人指定要看视频：把该会话最近一条视频消息放进按需补投队列。
+    def request_video_watch(self, session: str, svrid: str = "") -> None:
+        """主人指定要看视频：把被引用的那条视频消息放进按需补投队列。
 
         点击气泡后微信才落 mp4，这里给 2 分钟窗口让补投循环发现它。
         落盘 md5 从消息库 packed_info_data 取（实测直接含 32 位 hex）。
+        2026-12-13：引用消息带 refermsg svrid 时必须按它精确回查，
+        否则「最近一条视频」会在引用更早的视频时补错画面。
         """
         md5 = ""
         try:
             import hashlib
             table = f"Msg_{hashlib.md5(session.encode()).hexdigest()}"
             db = self._voice_db()
+            where = "WHERE server_id=? AND local_type=43" if svrid else "WHERE local_type=43"
+            args = (svrid,) if svrid else ()
+            sql = (f'SELECT packed_info_data FROM "{table}" {where} '
+                   f'ORDER BY create_time DESC LIMIT 1')
             for rel, path, _ in db._db_files:
                 if not str(path).replace("\\", "/").endswith(("message_0.db",)):
                     continue
                 try:
                     conn = db._open(rel)
-                    row = conn.execute(
-                        f'SELECT packed_info_data FROM "{table}" '
-                        f'WHERE local_type=43 ORDER BY create_time DESC LIMIT 1').fetchone()
+                    row = conn.execute(sql, args).fetchone()
                     conn.close()
                 except Exception:  # noqa: BLE001
                     continue

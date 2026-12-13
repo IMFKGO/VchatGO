@@ -514,7 +514,9 @@ class VchatGOAdapter(Platform):
         if ok and self.source is not None:
             fn = getattr(self.source, "request_video_watch", None)
             if callable(fn):
-                fn(session)
+                quote = raw.get("quote") if isinstance(raw.get("quote"), dict) else {}
+                svrid = str(quote.get("svrid") or "")
+                fn(session, svrid)
 
     # ── 生命周期 ────────────────────────────────────────────────────────────
     async def run(self):
