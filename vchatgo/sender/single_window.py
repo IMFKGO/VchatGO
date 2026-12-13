@@ -1922,14 +1922,64 @@ class SingleWindowSender:
                 root, msgs = self._message_root(hw)
                 if msgs is None:
                     return False, "会话里没有消息列表"
-                items = msgs.GetChildren()
-                videos = [it for it in items
-                          if "ChatVideoItemView" in str(it.ClassName or "")]
-                if not videos:
+                # 2026-12-13 实机扫描：微信 4.2 视频气泡的真实类名是
+                # mmui::ChatBubbleReferItemView，Name 形如「视频 下载0:04」
+                # （ChatVideoItemView 是撤回代码里的推测名，实际不存在）。
+                # UIA 只物化首屏约 10 项，视频可能在上面，用 PostMessage
+                # 滚轮往上拨再逐屏找，不动真实光标。
+                r = msgs.BoundingRectangle
+                cx, cy = int((r.left + r.right) / 2), int((r.top + r.bottom) / 2)
+                lp = ((cy & 0xFFFF) << 16) | (cx & 0xFFFF)
+                WM_MOUSEWHEEL, wp = 0x020A, ((120 & 0xFFFF) << 16)
+                target = None
+                for step in range(31):
+                    for it in msgs.GetChildren():
+                        if "ChatBubbleReferItemView" in str(it.ClassName or ""):
+                            target = it
+                            break
+                    if target is not None:
+                        break
+                    self._user32.PostMessageW(ctypes.c_void_p(hw), WM_MOUSEWHEEL, wp, lp)
+                    time.sleep(0.20)
+                    _, msgs = self._message_root(hw)
+                    if msgs is None:
+                        break
+                if target is None:
                     return False, "会话里没有视频气泡"
-                target = videos[-1]
-                self._post_click_rect(hw, target.BoundingRectangle)
-                log.info("[SINGLE] 已点击视频气泡触发下载：%s", contact)
+                # 2026-12-13 主人实机校准：下载按钮（白圈向下箭头）在**视频缩略图**
+                # 中心，而缩略图只占气泡左侧一块（竖屏视频约 1/5 宽），不在气泡
+                # 几何中心。实测气泡 (-692,527,-112,794) 的箭头在 (-570,655)，
+                # 即 x=left+0.21*w, y=top+0.48*h；点中心永远点不中。
+                # 主人点箭头后 3 秒内 mp4 落盘，验证通过。
+                # 用真实鼠标单击（拍一拍同款输入队列），PostMessage 左键对
+                # 这个自绘气泡不生效；窗口需不透明，alpha=1 时点击会穿透。
+                r2 = target.BoundingRectangle
+                bw, bh = r2.right - r2.left, r2.bottom - r2.top
+                x = int(r2.left + bw * 0.21)
+                y = int(r2.top + bh * 0.48)
+                import win32api, win32con, win32gui
+                SWP_Z = (win32con.SWP_NOMOVE | win32con.SWP_NOSIZE
+                         | win32con.SWP_NOACTIVATE)
+                cursor_before = win32api.GetCursorPos()
+                try:
+                    self._set_alpha(hw, 255)
+                    win32gui.SetWindowPos(hw, win32con.HWND_TOPMOST, 0, 0, 0, 0, SWP_Z)
+                    time.sleep(0.25)
+                    win32api.SetCursorPos((x, y))
+                    time.sleep(0.35)
+                    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+                    time.sleep(0.08)
+                    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                finally:
+                    try:
+                        win32api.SetCursorPos(cursor_before)
+                        win32gui.SetWindowPos(hw, win32con.HWND_NOTOPMOST,
+                                              0, 0, 0, 0, SWP_Z)
+                        self._set_alpha(hw, 1)
+                    except Exception:  # noqa: BLE001
+                        pass
+                log.info("[SINGLE] 已点击视频下载箭头触发落盘：%s（%s）",
+                        contact, str(target.Name or "")[:40])
                 return True, "已点击视频气泡，等待落盘"
             except Exception as exc:  # noqa: BLE001
                 log.warning("[SINGLE] 点击视频下载失败 %s：%s", contact, exc)
