@@ -8,8 +8,12 @@ AstrWeChat.exe 的进程能 open_account（python.exe 一律 SecurityStatus:2/-1
 
 协议：stdin 每行一个 JSON 命令；stdout 每行一个 JSON 事件：
   {"type":"status","ok":bool,...} / {"type":"messages","items":[...]}
-  / {"type":"sessions","items":[...]} / {"type":"pollerr",...}
-命令：{"cmd":"sessions"} 读会话列表；"stop" 或 stdin 关闭即退出。
+  / {"type":"sessions","items":[...]} / {"type":"history","req_id":...}
+  / {"type":"pollerr",...}
+命令：{"cmd":"sessions"} 读会话列表；
+      {"cmd":"history","session":"<username>","limit":30,"req_id":"<唯一串>"}
+      只读拉最近 N 条（上限 200，req_id 必填用于配对，见
+      docs/HANDOFF-VCHATGO-HISTORY.md）；"stop" 或 stdin 关闭即退出。
 
 基线（2026-11-13 离线修复）：每会话最后一条 server_id/create_time 落盘到
 data/wechat-baseline.json，AstrBot/插件重启后不再「只建基线、丢掉停机期间消息」：
@@ -661,6 +665,68 @@ def main() -> int:
         items.sort(key=lambda x: x["last"], reverse=True)
         log({"type": "sessions", "items": items[:200], "rc": rc})
 
+    def read_history(session: str, limit: int, req_id: str) -> None:
+        """按会话拉最近 N 条历史（只读，不碰轮询状态）。
+
+        2026-12-13：助手需要回头确认「刚才那句原话」「上一条谁发的」时，
+        现在只有这一条入口。刻意不写 seen/baseline/mirror/recalled——
+        写进去会打乱轮询去重，典型症状是「查过历史后新消息不推了」。
+        """
+        try:
+            n = int(limit or 30)
+        except (TypeError, ValueError):
+            n = 30
+        n = max(1, min(200, n))
+        if not req_id:
+            log({"type": "history", "req_id": "", "session": str(session or ""),
+                 "items": [], "rc": -1, "error": "missing req_id"})
+            return
+        if not session:
+            log({"type": "history", "req_id": req_id, "session": "",
+                 "items": [], "rc": -1, "error": "missing session"})
+            return
+        rc, msgs = take_json(lib.wcdb_get_messages, h, str(session).encode(), n, 0)
+        if rc != 0 or not isinstance(msgs, list):
+            log({"type": "history", "req_id": req_id, "session": session,
+                 "items": [], "rc": rc,
+                 "error": str(msgs)[:120] if msgs is not None else "no data"})
+            return
+        items = []
+        for m in msgs:
+            if not isinstance(m, dict):
+                continue
+            lt_raw = m.get("local_type")
+            try:
+                lo = str(int(lt_raw) & 0xFFFFFFFF) if lt_raw is not None else "1"
+            except (TypeError, ValueError):
+                lo = "1"
+            raw_c = str(m.get("message_content") or "")
+            # 非文本只给占位；文本要先把 zstd 压缩的十六进制串还原。
+            if lo == "1":
+                text = decompress_appmsg(raw_c) or raw_c
+                kind = "text"
+            elif lo == "49":
+                xml = decompress_appmsg(raw_c)
+                title = _field(xml, "title") if xml else ""
+                text = f"[链接/文件] {title}".strip() if title else TYPE_LABELS["49"]
+                kind = "quote" if (xml and "<refermsg>" in xml) else "file"
+            else:
+                text = TYPE_LABELS.get(lo, f"[类型{lo}]")
+                kind = {"3": "image", "34": "voice", "43": "video",
+                        "10000": "system"}.get(lo, "other")
+            items.append({
+                "server_id": str(m.get("server_id") or ""),
+                "local_id": m.get("local_id"),
+                "sender": str(m.get("sender_username") or ""),
+                "ts": int(m.get("create_time") or 0),
+                "ltype": lo,
+                "content": text if isinstance(text, str) else "",
+                "kind": kind,
+            })
+        items.sort(key=lambda x: x["ts"])
+        log({"type": "history", "req_id": req_id, "session": session,
+             "items": items, "rc": 0})
+
     def list_contacts(usernames: list[str]) -> None:
         """按 username 取显示名：发送端要用群名搜索会话，不能用 @chatroom id。
 
@@ -753,6 +819,10 @@ def main() -> int:
                 list_sessions()
             elif isinstance(cmd, dict) and cmd.get("cmd") in ("contact", "contacts"):
                 list_contacts([str(x) for x in (cmd.get("usernames") or [])])
+            elif isinstance(cmd, dict) and cmd.get("cmd") == "history":
+                read_history(str(cmd.get("session") or ""),
+                             int(cmd.get("limit") or 30),
+                             str(cmd.get("req_id") or ""))
 
         out_items = []
         now = int(time.time())
