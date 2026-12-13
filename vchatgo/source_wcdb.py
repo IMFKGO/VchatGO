@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """WcdbSource：托管 source_wcdb_helper.py 助手进程直读微信 4.x 消息库。
 
-关键机制（2026-11-13 夜间逆向实测）：
+关键机制（2026-11-13 夜间逆向实测，详见 docs/ASTRWECHAT-REVERSE.md §6）：
   * wcdb_api.dll 校验宿主进程映像名——只有叫 AstrWeChat.exe 的进程能开库
     （python.exe 一律 SecurityStatus:2 → open_account -1005；提权/关应用都不影响）。
   * 所以插件在 vendor/ 里放一份改名 python（AstrWeChat.exe，启动时从系统
@@ -146,6 +146,9 @@ class WcdbSource:
         # 语音补解队列：微信只把「界面上播放/接收过」的语音写进 VoiceInfo，
         # 消息一到就解多半取不到（2026-11-17 主人实测「发语音她解不出来」）。
         self._voice_retry: list[dict] = []
+        # 2026-12-13：视频补投队列。消息到达时 mp4 往往还没落盘（要点开播放
+        # 才有），DLL 恒返回 {}；等落盘后再补投，窗口 60 分钟、10s 一跳。
+        self._video_retry: list[dict] = []
         # 2026-11-26 审计 WF-09：图片落盘等待从读取循环里挪出来，走独立队列
         self._image_queue: asyncio.Queue | None = None
         self._image_backlog_warned = 0.0
@@ -201,6 +204,7 @@ class WcdbSource:
                  len(self.cfg.get("sessions") or []), self._helper_cfg()["poll_sec"],
                  self._helper_cfg()["backfill_minutes"])
         retry_task = asyncio.create_task(self._voice_retry_loop())
+        video_task = asyncio.create_task(self._video_retry_loop())
         # 2026-11-26 审计 WF-09：读循环只负责把图片消息入队；等图 60s 的代价
         # 只落在这条图自己身上，后面的文本/语音不再陪等。
         self._image_queue = asyncio.Queue()
@@ -231,6 +235,7 @@ class WcdbSource:
                     await self._sleep(3 * max(1, fails))
         finally:
             retry_task.cancel()
+            video_task.cancel()
             image_task.cancel()
         await self._kill()
 
@@ -860,6 +865,80 @@ class WcdbSource:
                         log.info("[wcdb] 语音补解成功，补投 svr=%s", mid[-18:])
                         await self.emit(abm)
 
+    # 2026-12-13：视频 mp4 只在主人点开播放后才落盘，消息到达时 DLL 恒空。
+    # 和语音同理，给 60 分钟窗口，10s 一跳，mp4 出现就补投带画面的一条。
+    _VIDEO_RETRY_WINDOW_SEC = 3600
+    _VIDEO_RETRY_TICK_SEC = 10.0
+
+    def _queue_video_retry(self, item: dict) -> None:
+        if len(self._video_retry) >= 50:
+            self._video_retry.pop(0)
+        self._video_retry.append({"item": dict(item), "first_ts": time.time()})
+
+    async def _video_retry_loop(self):
+        """每 10s 复查视频补投队列；mp4 落盘即重投，让模型看到 9 帧拼图。"""
+        while not self._stop.is_set():
+            await self._sleep(self._VIDEO_RETRY_TICK_SEC)
+            if self._stop.is_set() or not self._video_retry:
+                continue
+            now = time.time()
+            keep = []
+            for r in self._video_retry:
+                if now - r["first_ts"] <= self._VIDEO_RETRY_WINDOW_SEC:
+                    keep.append(r)
+                else:
+                    log.info("[wcdb] 视频补投放弃（%.0fs 没落盘）：svr=%s",
+                             now - r["first_ts"],
+                             str(r["item"].get("id") or "")[-18:])
+            self._video_retry = keep
+            for rec in list(self._video_retry):
+                item = rec["item"]
+                mid = str(item.get("id") or "")
+                disk_md5 = str(item.get("media_disk_md5") or "")
+                path = str(item.get("media_path") or "")
+                acct = str(Path(str(self.cfg.get("db_root") or "")) /
+                           str(self.cfg.get("my_wxid") or ""))
+                # 重新找 mp4：优先 helper 给的落盘 md5，其次 XML md5
+                if not path:
+                    path = await asyncio.to_thread(
+                        lambda: (self._find_video_on_disk(disk_md5, acct)
+                                 or self._find_video_on_disk(
+                                     str(item.get("media_md5") or ""), acct)))
+                if not path:
+                    continue
+                item["media_path"] = path
+                # 补投前把附件 AveFrames 挂上；复用 _attach_video_frames 的抽帧
+                await self._attach_video_frames(item)
+                if not str(item.get("sheet_path") or ""):
+                    continue
+                self._seen.discard(mid)
+                try:
+                    abm = await self._build_abm(item)
+                except Exception:  # noqa: BLE001
+                    log.exception("[wcdb] 视频补投异常：svr=%s", mid[-18:])
+                    continue
+                if abm is not None:
+                    self._video_retry.remove(rec)
+                    log.info("[wcdb] 视频补解成功，补投 svr=%s（9 帧拼图）", mid[-18:])
+                    await self.emit(abm)
+
+    @staticmethod
+    def _find_video_on_disk(md5: str, account_dir: str) -> str:
+        """按落盘 md5 扫 msg/video/<月>/<md5>.mp4，纯文件系统、不依赖 DLL。"""
+        if not md5 or not account_dir:
+            return ""
+        base = Path(account_dir) / "msg" / "video"
+        if not base.is_dir():
+            return ""
+        for pat in (f"*/{md5}.mp4", f"*/{md5}_raw.mp4"):
+            for p in sorted(base.glob(pat)):
+                try:
+                    if p.is_file() and p.stat().st_size > 1024:
+                        return str(p)
+                except OSError:
+                    continue
+        return ""
+
     async def _attach_video_frames(self, item: dict) -> None:
         """视频消息：找出本地 mp4 并抽 9 帧拼图（线程里做，别堵事件循环）。
 
@@ -881,18 +960,21 @@ class WcdbSource:
             account_dir = str(Path(str(self.cfg.get("db_root") or "")) / str(self.cfg.get("my_wxid") or ""))
         except Exception:  # noqa: BLE001
             account_dir = ""
+        # 2026-12-13：helper 用 cdnthumblength 反查到的落盘 md5（封面名），
+        # 比 XML md5 更能找到 mp4。优先用它再扫一次盘。
+        disk_md5 = str(item.get("media_disk_md5") or "")
+        if not path and disk_md5:
+            path = wx_video.find_local_video(disk_md5, account_dir)
         if not path:
-            path = wx_video.find_local_video(md5, account_dir)
-        if not path:
-            # 2026-11-19：微信只在「播放/下载」后才落明文 mp4，机器人不会去点开，
-            # 所以视频本体永远拿不到。但封面缩略图是消息一到就落的——退一步给一帧，
-            # 至少能看见画面大概是什么，比一句「还没下载」有用。
-            thumb = wx_video.find_thumb(md5, account_dir)
+            # 封面：helper 已定位的优先，否则按 XML md5 兜底找
+            thumb = str(item.get("media_thumb") or "") or wx_video.find_thumb(md5, account_dir)
+            if not thumb and disk_md5:
+                thumb = wx_video.find_thumb(disk_md5, account_dir)
             if thumb:
                 item["sheet_path"] = thumb
                 item["sheet_kind"] = "thumb"
             return
-        sheet = await asyncio.to_thread(wx_video.prepare, path, md5,
+        sheet = await asyncio.to_thread(wx_video.prepare, path, md5 or disk_md5,
                                        int(item.get("media_sec") or 0))
         if sheet:
             item["sheet_path"] = sheet
@@ -1208,10 +1290,15 @@ class WcdbSource:
                 text = (f"{tag}（只有封面一帧，画面和声音都没拿到，别猜内容）"
                         if kind == "thumb"
                         else f"{tag}（附 9 帧拼图，没有声音）")
+                # 封面只是线索，mp4 落盘后仍要补投真画面
+                if kind == "thumb":
+                    self._queue_video_retry(item)
             else:
                 text = f"{tag}（微信没下载这个视频，画面声音都没有，别猜内容）"
                 if content and content not in ("[视频]", "[空消息]"):
                     text = content
+                # 没画面就进补投队列：主人点开播放后 mp4 落盘，再补一条带 9 帧的。
+                self._queue_video_retry(item)
             comps.append(Plain(text))
         elif lo == 34:
             # 语音：silk 从 media_*.db 的 VoiceInfo 按 svr_id 取，解成 24k mono wav，

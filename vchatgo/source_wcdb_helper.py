@@ -199,8 +199,14 @@ def _media_md5(content: str) -> str:
     return m.group(1).lower() if m else ""
 
 
-def _video_meta(content: str) -> tuple[str, int]:
-    """视频 XML → (md5, 时长秒)。取不到就给空/0。"""
+def _video_meta(content: str) -> tuple[str, int, int]:
+    """视频 XML → (md5, 时长秒, 缩略图字节数)。取不到就给空/0。
+
+    2026-12-13：加第三个返回值 cdnthumblength。实测它是封面 _thumb.jpg 的
+    精确大小，全库 10/10 命中；封面文件名（去 _thumb.jpg）就是视频落盘 md5。
+    这是不依赖 DLL 时序的兜底：消息到达时 DLL 恒返回 {}，但你点开播放后 mp4
+    才落盘——靠这个 md5 才能找到那个晚到的 mp4。
+    """
     xml = decompress_appmsg(content) or content
     md5 = ""
     m = _IMG_MD5_RE.search(xml)
@@ -210,7 +216,30 @@ def _video_meta(content: str) -> tuple[str, int]:
     mm = re.search(r'playlength\s*=\s*"(\d+)"', xml)
     if mm:
         sec = int(mm.group(1))
-    return md5, sec
+    thumb_len = 0
+    tm = re.search(r'cdnthumblength\s*=\s*"(\d+)"', xml)
+    if tm:
+        thumb_len = int(tm.group(1))
+    return md5, sec, thumb_len
+
+
+def _find_video_by_thumb(thumb_len: int, account_dir: str) -> tuple[str, str]:
+    """按 cdnthumblength 找封面 → (封面路径, 落盘md5)。全库实测 10/10 命中。"""
+    if not thumb_len or not account_dir:
+        return "", ""
+    base = Path(account_dir) / "msg" / "video"
+    if not base.is_dir():
+        return "", ""
+    try:
+        for p in base.glob("*/*_thumb.jpg"):
+            try:
+                if p.is_file() and p.stat().st_size == thumb_len:
+                    return str(p), p.stem.replace("_thumb", "")
+            except OSError:
+                continue
+    except Exception:  # noqa: BLE001
+        pass
+    return "", ""
 
 _ZSTD = None
 
@@ -903,8 +932,10 @@ def main() -> int:
                     # 这里只回 md5/时长/是否本地已有，真正的抽帧交给插件（有 ffmpeg）。
                     text = TYPE_LABELS["43"]
                     quote, reply = None, text
-                    md5, vsec = _video_meta(content)
+                    md5, vsec, thumb_len = _video_meta(content)
                     vpath = ""
+                    thumb_path = ""
+                    disk_md5 = ""
                     why = "no-api"
                     try:
                         fn = getattr(lib, "wcdb_resolve_video_hardlink_md5", None)
@@ -912,7 +943,6 @@ def main() -> int:
                             out = ctypes.c_void_p()
                             # 第三参数传 NULL 才能命中（2026-12-13 实机三次重复验证）：
                             # 传 account_dir 或消息分片库路径一律返回 {}。
-                            # 旧版误传 _db_path，是视频一直被判「没下载」的另一半原因。
                             rc = fn(h, md5.encode(), None, ctypes.byref(out))
                             if rc == 0 and out.value:
                                 raw = ctypes.string_at(out.value).decode("utf-8", "replace")
@@ -926,6 +956,18 @@ def main() -> int:
                                 why = f"rc={rc}"
                     except Exception as e:  # noqa: BLE001
                         why = f"call:{type(e).__name__}"
+                    # 2026-12-13：DLL 拿不到 mp4 时，按封面大小反查落盘 md5。
+                    # 封面一到就落、mp4 要点开才落——这是补投链路的钥匙。
+                    if not vpath:
+                        thumb_path, disk_md5 = _find_video_by_thumb(thumb_len, account_dir)
+                        if disk_md5:
+                            candidate = _find_video_path(
+                                {"file_name": disk_md5 + ".mp4"}, account_dir)
+                            if candidate:
+                                vpath = candidate
+                                why = "thumb-hit"
+                            else:
+                                why = (why + "+thumb-only") if why != "no-api" else "thumb-only"
                     video_ok = bool(vpath) and Path(vpath).is_file()
                     log({"type": "media", "session": session[:24], "md5": md5,
                          "ok": video_ok, "why": why, "kind": "video"})
@@ -958,6 +1000,8 @@ def main() -> int:
                     item["media_path"] = vpath if video_ok else ""
                     item["media_md5"] = md5
                     item["media_sec"] = vsec
+                    item["media_thumb"] = thumb_path
+                    item["media_disk_md5"] = disk_md5
                 out_items.append(item)
                 # 原文快照：撤回时微信只留「"某某" 撤回了一条消息」，原文得自己留。
                 # 每会话只留最近 120 条，够覆盖 2 分钟撤回窗口。
