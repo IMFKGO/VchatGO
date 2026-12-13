@@ -868,10 +868,46 @@ class WcdbSource:
                         log.info("[wcdb] 语音补解成功，补投 svr=%s", mid[-18:])
                         await self.emit(abm)
 
-    # 2026-12-13：视频 mp4 只在主人点开播放后才落盘，消息到达时 DLL 恒空。
-    # 和语音同理，给 60 分钟窗口，10s 一跳，mp4 出现就补投带画面的一条。
-    _VIDEO_RETRY_WINDOW_SEC = 3600
+    # 2026-12-13：视频补投队列。只在主人明确指定要看某个视频时按需入队，
+    # 不再常驻等待；窗口 2 分钟、10s 一跳，mp4 落盘即抽帧补投。
+    _VIDEO_RETRY_WINDOW_SEC = 120
     _VIDEO_RETRY_TICK_SEC = 10.0
+
+    def request_video_watch(self, session: str) -> None:
+        """主人指定要看视频：把该会话最近一条视频消息放进按需补投队列。
+
+        点击气泡后微信才落 mp4，这里给 2 分钟窗口让补投循环发现它。
+        落盘 md5 从消息库 packed_info_data 取（实测直接含 32 位 hex）。
+        """
+        md5 = ""
+        try:
+            import hashlib
+            table = f"Msg_{hashlib.md5(session.encode()).hexdigest()}"
+            db = self._voice_db()
+            for rel, path, _ in db._db_files:
+                if not str(path).replace("\\", "/").endswith(("message_0.db",)):
+                    continue
+                try:
+                    conn = db._open(rel)
+                    row = conn.execute(
+                        f'SELECT packed_info_data FROM "{table}" '
+                        f'WHERE local_type=43 ORDER BY create_time DESC LIMIT 1').fetchone()
+                    conn.close()
+                except Exception:  # noqa: BLE001
+                    continue
+                if row and row[0]:
+                    m = re.search(rb"[0-9a-fA-F]{32}", bytes(row[0]))
+                    if m:
+                        md5 = m.group(0).decode().lower()
+                        break
+        except Exception as e:  # noqa: BLE001
+            log.warning("[wcdb] 按需视频查落盘 md5 失败：%s", e)
+        item = {"session": session, "id": f"video-watch-{int(time.time())}",
+                "local_id": "", "ltype": "43", "content": "[视频]",
+                "ts": int(time.time()), "backfill": False,
+                "media_md5": md5, "media_disk_md5": md5, "media_sec": 0}
+        self._queue_video_retry(item)
+        log.info("[wcdb] 按需视频入队：session=%s md5=%s", session[-20:], md5[:12] or "-")
 
     def _queue_video_retry(self, item: dict) -> None:
         if len(self._video_retry) >= 50:
@@ -1285,26 +1321,22 @@ class WcdbSource:
                             note=str(item.get("media_note") or "")[:120])
                 return None
         elif lo == 43:
-            # 视频：mp4 要「播放/下载」后才落盘，机器人拿不到全程。
-            # 有封面就附一帧当线索，但必须写明「内容不知道」，不许她顺着封面编剧情。
+            # 2026-12-13 主人定调：没看到视频就别自报家门。
+            # 视频消息默认静默——不塞「没下载/没落盘/别猜内容」这类负面文案，
+            # 也不进常驻补投队列。只有主人明确指定要看某个视频时，才由
+            # adapter 走「点击气泡触发下载 → mp4 落盘 → 抽帧补投」的路径。
+            # 封面只是届时按需挂的线索，平时不打扰模型上下文。
             sec = int(item.get("media_sec") or 0)
             sheet = str(item.get("sheet_path") or "")
             kind = str(item.get("sheet_kind") or "")
             tag = f"[视频{(' ' + str(sec) + ' 秒') if sec else ''}]"
-            if sheet and Path(sheet).is_file():
+            if sheet and Path(sheet).is_file() and kind == "sheet":
                 comps.append(Image(file=sheet))
-                text = (f"{tag}（只有封面一帧，画面和声音都没拿到，别猜内容）"
-                        if kind == "thumb"
-                        else f"{tag}（附 9 帧拼图，没有声音）")
-                # 封面只是线索，mp4 落盘后仍要补投真画面
-                if kind == "thumb":
-                    self._queue_video_retry(item)
+                text = f"{tag}（附 9 帧拼图，没有声音）"
+            elif content and content not in ("[视频]", "[空消息]"):
+                text = content
             else:
-                text = f"{tag}（微信没下载这个视频，画面声音都没有，别猜内容）"
-                if content and content not in ("[视频]", "[空消息]"):
-                    text = content
-                # 没画面就进补投队列：主人点开播放后 mp4 落盘，再补一条带 9 帧的。
-                self._queue_video_retry(item)
+                text = tag
             comps.append(Plain(text))
         elif lo == 34:
             # 语音：silk 从 media_*.db 的 VoiceInfo 按 svr_id 取，解成 24k mono wav，

@@ -1888,6 +1888,67 @@ class SingleWindowSender:
             return int(max(rect.left + 20, rect.right - 50 - width / 2))
         return int(min(rect.right - 20, rect.left + 20 + width / 2))
 
+    def download_video(self, contact: str) -> tuple[bool, str]:
+        """按需点击视频气泡，让微信把视频本体下载到本地（mp4 落盘）。
+
+        2026-12-13 主人定调：只有「有人指定鱼要看这个视频」时才调这里，
+        平时视频消息静默。微信 4.x 只在视频气泡被点击/播放后才落明文 mp4，
+        所以左键点一下就是让 mp4 出现的开关。
+
+        复用撤回功能验证过的窗口准备（副屏、不压主屏、光标锚定）和
+        `_post_click_rect` 的 PostMessage 左键——不移动真实光标、不抢前台。
+        定位按 UIA 类名 `ChatVideoItemView` 取最近一条视频气泡。
+        """
+        with self._lock:
+            prev_fg = self._user32.GetForegroundWindow()
+            try:
+                import win32api as _wapi
+                _cursor_anchor = _wapi.GetCursorPos()
+            except Exception:  # noqa: BLE001
+                _cursor_anchor = None
+            try:
+                if not self._require_bot_window():
+                    return False, "机器人微信窗口不在"
+                from .uia_native import wait_user_idle
+                if not self._wait_not_fullscreen(20.0):
+                    return False, "屏幕全屏中，暂缓"
+                if not wait_user_idle(0.6, 8.0):
+                    return False, "主人正在操作键鼠，暂缓"
+                hw = self._target(contact)
+                if not hw or not _same_name(self._label(hw), contact):
+                    return False, "打不开会话"
+                self._bring_to_secondary(hw)
+                time.sleep(0.55)
+                root, msgs = self._message_root(hw)
+                if msgs is None:
+                    return False, "会话里没有消息列表"
+                items = msgs.GetChildren()
+                videos = [it for it in items
+                          if "ChatVideoItemView" in str(it.ClassName or "")]
+                if not videos:
+                    return False, "会话里没有视频气泡"
+                target = videos[-1]
+                self._post_click_rect(hw, target.BoundingRectangle)
+                log.info("[SINGLE] 已点击视频气泡触发下载：%s", contact)
+                return True, "已点击视频气泡，等待落盘"
+            except Exception as exc:  # noqa: BLE001
+                log.warning("[SINGLE] 点击视频下载失败 %s：%s", contact, exc)
+                return False, f"{type(exc).__name__}: {exc}"
+            finally:
+                try:
+                    self._restore_main()
+                    if prev_fg and self._user32.GetForegroundWindow() != prev_fg:
+                        self._user32.SetForegroundWindow(prev_fg)
+                except Exception:  # noqa: BLE001
+                    pass
+                if _cursor_anchor is not None:
+                    try:
+                        import win32api as _wapi
+                        if _wapi.GetCursorPos() != _cursor_anchor:
+                            _wapi.SetCursorPos(_cursor_anchor)
+                    except Exception:  # noqa: BLE001
+                        pass
+
     def recall_messages(self, contact: str, texts: list[str]) -> list[tuple[bool, str]]:
         """批量撤回：一次开窗准备，逐条右键，最后统一还原。
 

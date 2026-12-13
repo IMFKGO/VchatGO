@@ -476,7 +476,45 @@ class VchatGOAdapter(Platform):
             event.set_extra("dsh_trace_id", tid)
         except Exception:  # noqa: BLE001
             pass
+        # 2026-12-13 主人定调：只有「有人指定鱼要看这个视频」时才触发下载。
+        # 条件：引用了视频（quote.type=43），或本条自己的话里点名要看视频。
+        # 触发后微信把 mp4 落盘，source 的按需补投会抽 9 帧再补一条消息。
+        try:
+            if self._wants_video(raw, abm.message_str):
+                asyncio.create_task(self._request_video_download(raw, tid))
+        except Exception:  # noqa: BLE001 按需视频不能影响正常入站
+            log.exception("[adapter] 按需视频触发异常")
         self.commit_event(event)
+
+    @staticmethod
+    def _wants_video(raw: dict, text: str) -> bool:
+        """是否有人明确指定要看某个视频。"""
+        quote = raw.get("quote") if isinstance(raw.get("quote"), dict) else {}
+        if str(quote.get("type") or "") == "43":
+            return True
+        reply = str(raw.get("reply") or text or "")
+        return bool(re.search(r"(看|看看|瞧|播放|放一下|打开|分析)[^。！？\n]{0,8}(这个|这条|那个|上面|刚发|发的)?视频"
+                              r"|视频[^。！？\n]{0,6}(里|中|在干|是什么|什么|看看)", reply))
+
+    async def _request_video_download(self, raw: dict, tid: str) -> None:
+        """点一下视频气泡触发落盘，并让 source 按需补投（不阻塞事件循环）。"""
+        session = str(raw.get("session") or "")
+        contact = str(raw.get("session_name") or session)
+        sender = self.sender
+        if sender is None:
+            self._ensure_sender()
+            sender = self.sender
+        dl = getattr(sender, "download_video", None)
+        if not callable(dl):
+            return
+        ok, why = await asyncio.to_thread(dl, contact)
+        log.info("[adapter] 按需视频下载：ok=%s why=%s session=%s", ok, why, session[-20:])
+        obs.event("adapter", "video_download_click", trace=tid,
+                  session=session[-24:], ok=bool(ok), why=str(why)[:120])
+        if ok and self.source is not None:
+            fn = getattr(self.source, "request_video_watch", None)
+            if callable(fn):
+                fn(session)
 
     # ── 生命周期 ────────────────────────────────────────────────────────────
     async def run(self):
