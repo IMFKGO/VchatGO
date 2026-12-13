@@ -57,6 +57,42 @@ _IMG_MD5_RE = re.compile(r'\b(?:hd)?md5\s*=\s*"([0-9a-fA-F]{16,40})"')
 _MEDIA_EXT = (".jpg", ".jpeg", ".png", ".gif", ".webp", ".bmp", ".dat", ".mp4", ".mov")
 
 
+def _find_video_path(obj, account_dir: str = "") -> str:
+    """视频 hardlink 接口专用解析（2026-12-13 实机实测定死格式）。
+
+    和图片版不同：wcdb_resolve_video_hardlink_md5 返回的不是完整路径，而是
+        {"db_path": "<...>/hardlink/hardlink.db",
+         "file_name": "<落盘md5>.mp4",
+         "resolved_md5": "<落盘md5>"}
+    旧代码用 _find_media_path（只认真实存在的绝对路径）去解它，file_name 是
+    光文件名、永远 is_file()==False，于是 35 个已落盘的视频全被报成「没下载」。
+
+    实测：XML 的 md5/newmd5/originsourcemd5 都不等于落盘文件名，唯一可靠映射
+    就是这个接口的 file_name；拼到 <account>/msg/video/<月>/ 下即命中。
+    返回绝对路径，交给插件侧 wx_video.prepare 抽 9 帧拼图。
+    """
+    if not account_dir:
+        return ""
+    name = ""
+    if isinstance(obj, dict):
+        name = str(obj.get("file_name") or "").strip()
+    elif isinstance(obj, str):
+        # 兼容旧 DLL 直接给完整路径的情况
+        if obj.strip().lower().endswith(_MEDIA_EXT) and Path(obj.strip()).is_file():
+            return str(Path(obj.strip()))
+        return ""
+    if not name or not name.lower().endswith(_MEDIA_EXT):
+        return ""
+    base = Path(account_dir) / "msg" / "video"
+    if not base.is_dir():
+        return ""
+    # 月份目录不写死，微信按 YYYY-MM 分；同名文件只可能在一个月份里
+    for p in sorted(base.glob(f"*/{name}")):
+        if p.is_file() and p.stat().st_size > 1024:
+            return str(p)
+    return ""
+
+
 def _find_media_path(obj) -> str:
     """从 DLL 返回的 JSON 里递归找真实存在的媒体文件路径；找不到返回空串。"""
     got = _collect_media_paths(obj)
@@ -869,22 +905,30 @@ def main() -> int:
                     quote, reply = None, text
                     md5, vsec = _video_meta(content)
                     vpath = ""
+                    why = "no-api"
                     try:
                         fn = getattr(lib, "wcdb_resolve_video_hardlink_md5", None)
                         if fn is not None and md5:
                             out = ctypes.c_void_p()
-                            rc = fn(h, md5.encode(), str(m.get("_db_path") or "").encode(),
-                                    ctypes.byref(out))
+                            # 第三参数传 NULL 才能命中（2026-12-13 实机三次重复验证）：
+                            # 传 account_dir 或消息分片库路径一律返回 {}。
+                            # 旧版误传 _db_path，是视频一直被判「没下载」的另一半原因。
+                            rc = fn(h, md5.encode(), None, ctypes.byref(out))
                             if rc == 0 and out.value:
                                 raw = ctypes.string_at(out.value).decode("utf-8", "replace")
                                 lib.wcdb_free_string(out)
                                 try:
-                                    vpath = _find_media_path(json.loads(raw))
+                                    vpath = _find_video_path(json.loads(raw), account_dir)
+                                    why = "hardlink-hit" if vpath else f"hardlink-empty:{raw[:100]}"
                                 except Exception:  # noqa: BLE001
-                                    vpath = ""
-                    except Exception:  # noqa: BLE001
-                        vpath = ""
+                                    why = "bad-json"
+                            else:
+                                why = f"rc={rc}"
+                    except Exception as e:  # noqa: BLE001
+                        why = f"call:{type(e).__name__}"
                     video_ok = bool(vpath) and Path(vpath).is_file()
+                    log({"type": "media", "session": session[:24], "md5": md5,
+                         "ok": video_ok, "why": why, "kind": "video"})
                 else:
                     text = TYPE_LABELS.get(str(lo), f"[类型{lt_raw}]")
                     quote, reply = None, text
