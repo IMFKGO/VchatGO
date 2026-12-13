@@ -1946,18 +1946,31 @@ class SingleWindowSender:
                         break
                 if target is None:
                     return False, "会话里没有视频气泡"
-                # 2026-12-13 主人实机校准：下载按钮（白圈向下箭头）在**视频缩略图**
-                # 中心，而缩略图只占气泡左侧一块（竖屏视频约 1/5 宽），不在气泡
-                # 几何中心。实测气泡 (-692,527,-112,794) 的箭头在 (-570,655)，
-                # 即 x=left+0.21*w, y=top+0.48*h；点中心永远点不中。
-                # 主人点箭头后 3 秒内 mp4 落盘，验证通过。
-                # 用真实鼠标单击（拍一拍同款输入队列），PostMessage 左键对
-                # 这个自绘气泡不生效；窗口需不透明，alpha=1 时点击会穿透。
+                # 点击前必须重新校准：看门狗可能已把窗口 park 回屏外，
+                # UIA 的 BoundingRectangle 缓存的是搬窗前的旧坐标，
+                # 直接拿去 SetCursorPos 会被系统夹到屏幕边界而点空。
+                # 实测气泡相对窗口左边界恒为 +308，故用实时窗口 rect 换算。
+                import win32api, win32con, win32gui
+                wr = win32gui.GetWindowRect(hw)
+                if wr[0] < -1080 or wr[2] > 0:      # 不在副屏可见区，重新搬
+                    self._bring_to_secondary(hw)
+                    time.sleep(0.6)
+                    wr = win32gui.GetWindowRect(hw)
+                    _, msgs = self._message_root(hw)
+                    for it in (msgs.GetChildren() if msgs else []):
+                        if "ChatBubbleReferItemView" in str(it.ClassName or ""):
+                            target = it
+                            break
+                if target is None:
+                    return False, "会话里没有视频气泡"
                 r2 = target.BoundingRectangle
                 bw, bh = r2.right - r2.left, r2.bottom - r2.top
-                x = int(r2.left + bw * 0.21)
-                y = int(r2.top + bh * 0.48)
-                import win32api, win32con, win32gui
+                # UIA rect 与实时窗口 rect 的差就是缓存漂移量
+                dx = wr[0] - (r2.left - 308)
+                # 竖屏缩略图（高/宽>0.4）箭头在左侧 0.21w；横屏在中心 0.5w。
+                # 实测竖屏 510x267 箭头 x=0.21w，横屏 510x160 在中心附近。
+                fx = 0.21 if bh > bw * 0.4 else 0.50
+                cands = [(fx, 0.48), (0.50, 0.50), (0.72, 0.50)] if fx == 0.21 else [(0.50, 0.50), (0.35, 0.50), (0.21, 0.48)]
                 SWP_Z = (win32con.SWP_NOMOVE | win32con.SWP_NOSIZE
                          | win32con.SWP_NOACTIVATE)
                 cursor_before = win32api.GetCursorPos()
@@ -1965,11 +1978,21 @@ class SingleWindowSender:
                     self._set_alpha(hw, 255)
                     win32gui.SetWindowPos(hw, win32con.HWND_TOPMOST, 0, 0, 0, 0, SWP_Z)
                     time.sleep(0.25)
-                    win32api.SetCursorPos((x, y))
-                    time.sleep(0.35)
-                    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
-                    time.sleep(0.08)
-                    win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                    for ax, ay in cands:
+                        x = int(r2.left + bw * ax + dx)
+                        y = int(r2.top + bh * ay)
+                        if x < -1080 or x > 0:
+                            continue
+                        win32api.SetCursorPos((x, y))
+                        time.sleep(0.28)
+                        if win32api.GetCursorPos() != (x, y):
+                            continue          # 被系统夹住，说明坐标无效
+                        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+                        time.sleep(0.08)
+                        win32api.mouse_event(win32con.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+                        time.sleep(0.6)
+                    # 给微信几秒处理下载，别立刻把窗口拉走
+                    time.sleep(2.0)
                 finally:
                     try:
                         win32api.SetCursorPos(cursor_before)
