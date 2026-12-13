@@ -6,7 +6,7 @@ desc: >
   注册 weixin_vchatgo 平台；入站支持 WCDB 直读与 WeFlow SSE 回退，
   出站通过 Windows UI 自动化发送文本、图片、文件和语音。
   仓库不包含微信客户端、WCDB 原生库和登录态，需要在目标机器单独准备。
-version: 0.2.3
+version: 0.2.2
 author: IMFKGO
 repo: https://github.com/IMFKGO/VchatGO
 astrbot_version: ">=4.16,<5"

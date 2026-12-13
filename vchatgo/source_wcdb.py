@@ -849,7 +849,10 @@ class WcdbSource:
             for rec in list(self._voice_retry):
                 item = rec["item"]
                 mid = str(item.get("id") or "")
-                self._seen.discard(mid)
+                # 去重键是 mid:local_id，discard 必须用同一个键；
+                # 只 discard(mid) 删不到，补投会被 duplicate_skip 吞掉。
+                _lid = str(item.get("local_id") or "")
+                self._seen.discard(f"{mid}:{_lid}" if _lid else mid)
                 try:
                     abm = await self._build_abm(item)
                 except Exception:  # noqa: BLE001 单条失败不影响其余
@@ -911,7 +914,10 @@ class WcdbSource:
                 await self._attach_video_frames(item)
                 if not str(item.get("sheet_path") or ""):
                     continue
-                self._seen.discard(mid)
+                # 去重键是 mid:local_id，discard 必须用同一个键；
+                # 只 discard(mid) 删不到，补投会被 duplicate_skip 吞掉。
+                _lid = str(item.get("local_id") or "")
+                self._seen.discard(f"{mid}:{_lid}" if _lid else mid)
                 try:
                     abm = await self._build_abm(item)
                 except Exception:  # noqa: BLE001
