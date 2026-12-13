@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 """PostMessage 无焦点发送后端（2026-11-13，项目约定「回复不抢鼠标键盘、文本不碰剪贴板」）。
 
-实验定级（微信 4.x / Qt51514QWindowIcon，全程零抢焦点）：
+实验定级（dsh/ops/probe_wechat_send.py，微信 4.x / Qt51514QWindowIcon，全程零抢焦点）：
   ✓ WM_KEYDOWN/WM_CHAR 无焦点打字（含中文）→ 聊天输入框
   ✓ 投鼠标消息点会话列表 / 点搜索框 + WM_CHAR + Enter → 任意会话切换
   ✓ 投 Enter 发送、投 Backspace 清理；搜索跳成后搜索框自动清空
@@ -262,6 +262,25 @@ class PostMsgSender:
         except Exception as exc:  # noqa: BLE001
             log.exception("[POSTMSG→SINGLE] 拍一拍异常")
             log.warning("[POSTMSG→SINGLE] 拍一拍异常类型=%s：%s", type(exc).__name__, exc)
+            return False, f"{type(exc).__name__}: {exc}"
+
+    def download_video(self, contact: str) -> tuple[bool, str]:
+        """按需点击视频气泡触发落盘：委托给 poke_sender（同拍一拍路径）。
+
+        2026-12-13：postmsg 后端下 adapter 拿到的是 PostMsgSender，
+        download_video 实际在 SingleWindowSender 上；不转发就整条
+        按需视频链路静默断掉（与当年拍一拍 AttributeError 同型）。
+        """
+        if self.poke_sender is None:
+            log.error("[POSTMSG✗] 没有视频点击发送器 → %s", contact)
+            return False, "视频点击发送器未配置"
+        try:
+            ok, msg = self.poke_sender.download_video(contact)
+            log.info("[POSTMSG→SINGLE] 点击视频下载 → %s：%s（%s）",
+                     contact, "ok" if ok else "FAIL", msg)
+            return bool(ok), str(msg)
+        except Exception as exc:  # noqa: BLE001
+            log.exception("[POSTMSG→SINGLE] 点击视频下载异常")
             return False, f"{type(exc).__name__}: {exc}"
 
     def recall_message(self, contact: str, text: str) -> tuple[bool, str]:
