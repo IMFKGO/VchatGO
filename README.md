@@ -68,7 +68,7 @@ VchatGO 把本机微信接进 AstrBot：AI 能像真人一样收发消息，图�
 | AstrBot `>=4.16,<5` | 宿主、事件总线和 Agent 运行时 | 插件不加载 |
 | 微信 PC 4.x，机器人账号已登录 | 本地库和发送窗口 | 无消息可读，也无法发送 |
 | `vendor/wcdb_api.dll`、`vendor/wcdb/` | WCDB 原生库 | 无法开库；仓库不随附，需从上游 AstrWeChat 发布包准备 |
-| Python 3.12（系统已安装） | 启动时自动复制为 `vendor/AstrWeChat.exe`（WCDB DLL 只认这个进程名），无需手动准备 | 找不到 Python312 时无法生成 helper |
+| Python 3.12，装在默认位置 `C:\Program Files\Python312\` | 插件从这里复制一份、改名为 `vendor/AstrWeChat.exe` 当 WCDB 助手宿主（DLL 只认这个进程名）；不用你手动放 | 装到别的路径会找不到；改目录名或换版本需同步改 `source_wcdb.py` 里的路径 |
 | `requirements.txt` 中的 Python 依赖 | `pywin32`、`uiautomation`、`Pillow` 等 | 插件导入或发送失败 |
 | 至少一个 `sessions` 白名单会话 | 告诉插件要接哪些私聊/群 | 入站为空，设置页显示 0 个会话 |
 
@@ -82,7 +82,6 @@ VchatGO 把本机微信接进 AstrBot：AI 能像真人一样收发消息，图�
 | `sounddevice`（`pip install sounddevice`） | 用 Soundpad / VB-Cable 播放语音时的 Python 音频接口 | 语音气泡不可用；文字/图片/文件不受影响 |
 | ffmpeg | 语音合成/转码 | 语音链路可能在转码阶段失败 |
 | 火山 TTS 凭据 | 想把文字合成语音 | 只能发文字，或回落到 AstrBot 的 `volc-tts` provider |
-| ~~SenseVoice STT 端点~~ | **已停用**：语音失败不再自动转写补发，改为上报失败由上层补原文 | 无需配置；旧配置里留着这个字段也不生效 |
 | NapCat / QQ 适配器 | 全屏暂存时想收 QQ 确认 | 暂存和自动续发仍然可用，只是没有 QQ 提示 |
 | 外部看板 / `status_file` / `message_dir` | 想做外部状态监控和流水 | 插件照常收发，只是没有外部观测 |
 
@@ -90,18 +89,18 @@ VchatGO 把本机微信接进 AstrBot：AI 能像真人一样收发消息，图�
 
 ## 5 分钟开始
 
-### 1. 安装插件
+### 1. 装插件
 
-目录名必须是 `astrbot_plugin_vchatgo`：
+克隆到 AstrBot 的插件目录，**目录名保持 `astrbot_plugin_vchatgo`**（AstrBot 按这个名字加载插件，全屏暂存的落盘目录也用它，改名会加载失败或丢暂存）：
 
 ```powershell
 git clone https://github.com/IMFKGO/VchatGO.git `
   <AstrBot>\data\plugins\astrbot_plugin_vchatgo
 ```
 
-### 2. 放运行资产
+### 2. 放两个文件，装依赖
 
-把上游 AstrWeChat 发布包中的以下文件放进插件目录：
+从上游 AstrWeChat 发布包里，把 `wcdb_api.dll` 和整个 `wcdb/` 目录放进插件的 `vendor/` 下：
 
 ```text
 vendor/
@@ -109,26 +108,27 @@ vendor/
   wcdb/
 ```
 
-`AstrWeChat.exe` 不用手动放——插件启动时会从系统 Python 3.12 自动复制并改名生成（WCDB DLL 只认这个进程名）。
-
-### 3. 装 Python 依赖
+安装 Python 依赖：
 
 ```powershell
 python -m pip install -r requirements.txt
 ```
 
-### 4. 在设置页填最小配置
+`AstrWeChat.exe` 不用管——插件启动时会自己从系统 Python 生成。这一步是一次性的，以后升级插件不用重做。
 
-重启 AstrBot，打开 VchatGO 设置页，按顺序填：
+### 3. 填最小配置，发一条测试
 
-1. **连接**：`db_root`、`my_wxid`、`bot_wxid`。先用 `source_mode=wcdb`，确认能开库。
-2. **会话**：点“从库里拉取会话”，勾选主人私聊和一个测试群。
-3. **发送**：保持 `send_backend=single`，先发一条测试文本。
-4. **语音 / 全屏守门 / 高级**：先不填，等文字链路稳定后再逐项打开。
+重启 AstrBot，打开 VchatGO 设置页，只填这三处就能收消息、发文字：
 
-### 5. 验证顺序
+1. **连接**：`db_root`、`my_wxid`、`bot_wxid`（`source_mode` 保持默认 `wcdb`）。
+2. **会话**：点「从库里拉取会话」，勾选主人私聊和一个测试群。
+3. **发送**：先发一条测试文本，通了再往下开图片、语音。
 
-先私聊文本 → 再群聊文本 → 再图片 → 最后语音。不要一上来就开群发或语音；出问题时会分不清是入站、出站还是语音链路。
+其他页面（语音 / 全屏守门 / 高级）先跳过，等文字链路稳定再逐项打开。
+
+### 想早点用上的话
+
+图片、文件、语音、拍一拍、撤回都能用，但都在设置页里按开关——按需开，不必一次配齐。先私聊文字 → 群聊文字 → 图片 → 语音，按顺序验证；一上来全开，出问题就分不清是入站、出站还是语音链路坏了。
 
 ## 配置地图
 
