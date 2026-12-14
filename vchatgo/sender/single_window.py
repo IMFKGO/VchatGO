@@ -93,6 +93,10 @@ class SingleWindowSender:
                  screen_classes=None, screen_processes=None, **_ignored):
         self.bot_wxid = str(bot_wxid or "")
         self._detailed = bool(detailed_logging)
+        # 2026-12-14：图片「已回车但没确认落地」标记。这种状态下图多半已经发出去了，
+        # 只是微信消息列表没及时刷新。上层若据此重发就会重复（主人实测最后一张发两遍）。
+        # 置位后 send_image 的兜底重发路径会跳过，等下一轮再判。
+        self._image_maybe_sent = False
         # 2026-12-02：全屏判定跟插件配置走；None 时 screen_guard 用内置默认。
         self._screen_classes = screen_classes
         self._screen_processes = screen_processes
@@ -2989,11 +2993,19 @@ class SingleWindowSender:
         这里按同一套路实现，并保留原来的消息列表变化校验。
         """
         with self._lock:
+            self._image_maybe_sent = False   # 每次发送先清标记
             try:
                 send_path, tmp = self._coerce_viewable_image(path)
                 try:
                     if self._send_image_locked(contact, send_path):
                         return True
+                    # 2026-12-14：已回车但消息列表没刷新（图多半已发出）。
+                    # 这时走屏外激活重发会造成重复——主人实测「最后一张发两遍」。
+                    # 直接返回 False 让上层按失败处理，但绝不重发。
+                    if self._image_maybe_sent:
+                        log.warning("[SINGLE] 图已回车但未确认落地，跳过重发避免重复：%s",
+                                    os.path.basename(send_path))
+                        return False
                     # 2026-11-17 复发根因：控件级 `SetFocus` + UIA `SendKeys` 只在
                     # 微信窗口本来就吃得进键态时有效——窗口被别的程序压到后台，
                     # Ctrl+V 到不了 Qt 输入框，输入框 Value 里就不会出现 U+FFFC，
@@ -3015,11 +3027,15 @@ class SingleWindowSender:
                         if self._screen_busy():
                             log.warning("[SINGLE] 全屏/游戏前台，跳过屏外激活发图")
                             return False
-                        if not wait_user_idle(1.2, 3.0):
+                        if not wait_user_idle(0.4, 2.5):
                             # 2026-12-08 17:25 主人「对」（媒体也该排队而不是丢）：
                             # 这里原来只 warning + return False，adapter 把它
                             # 当普通失败丢掉。改成抛 ScreenBusy，走 adapter
                             # 现成的「暂存 → 空闲自动续发」通路。
+                            # 2026-12-14：阈值从 1.2s/3.0s 收紧到 0.4s/2.5s。
+                            # 主人实测「明明没全屏游戏，还有一张图进了暂存箱」——
+                            # 他只是切窗口/滑鼠标就被判忙。发图只借剪贴板不抢键盘，
+                            # 键鼠动一下不该拦；全屏游戏另有 _screen_busy 在管。
                             from .postmsg_sender import ScreenBusy
                             log.warning("[SINGLE] 主人正在操作键鼠，发图转入暂存队列")
                             raise ScreenBusy("主人在用键鼠")
@@ -3213,18 +3229,31 @@ class SingleWindowSender:
                 log.exception("[SINGLE] 回车投递失败")
                 return False
             deadline = time.time() + 6.0
+            last_cleared, last_changed, last_known = None, None, False
             while time.time() < deadline:
                 time.sleep(0.5)
                 _, msgs2 = self._controls(hw)
                 after = self._tail(msgs2)
                 try:
                     cleared = (inp.GetValuePattern().Value or "").replace("\ufffc", "") == ""
+                    cleared_known = True
                 except Exception:  # noqa: BLE001
                     cleared = True
+                    cleared_known = False
+                last_cleared, last_changed = cleared, (after != before)
+                last_known = cleared_known
                 if cleared and after != before:
                     self._d("图片发送成功 %s → %s", contact, after[-2:])
                     return True
-            log.warning("[SINGLE] 图片回车后消息列表没变化（会话=%s）", contact)
+            # 2026-12-14：判失败前把两个条件分别打出来。原来只写「没变化」，
+            # 分不清是输入框没清空（真没发出去）还是消息列表没刷新（其实发出去了），
+            # 上层据此决定要不要重发——判错就会重复发。
+            log.warning("[SINGLE] 图片回车后未确认落地（会话=%s，输入框已清空=%s，"
+                        "消息列表有变化=%s）", contact, last_cleared, last_changed)
+            # 只有**明确读到**输入框已清空，才认定「图已被微信吃进去、只是列表没刷新」。
+            # 读不到 Value 时 cleared 默认 True，那种情况不能标记，否则真丢图。
+            if last_cleared and last_known:
+                self._image_maybe_sent = True
             return False
         finally:
             self._set_alpha(hw, 255)
