@@ -2311,6 +2311,40 @@ class VchatGOAdapter(Platform):
                     reply_prefix = f"「{quoted[:80]}」\n"
                     degraded.append("Reply→文本")
                 continue
+            elif cname in ("Nodes", "Node"):
+                # 2026-12-14 事故：鱼把回复包成合并转发（Nodes）发出来，
+                # 微信没有这个概念，旧代码走 else 分支「忽略」→ 整条回复变空，
+                # 主人只看到「思考中」然后什么都没有。
+                # 这里把里面的 Node 逐条展开成文本（多条之间换行），别丢内容。
+                def _flatten(comp_list) -> list[str]:
+                    out: list[str] = []
+                    for c in (comp_list or []):
+                        cn = type(c).__name__
+                        if cn == "Plain":
+                            out.append(str(getattr(c, "text", "") or ""))
+                        elif cn == "Image":
+                            out.append("[图片]")
+                        elif cn == "Record":
+                            out.append("[语音]")
+                        elif cn in ("Node", "Nodes"):
+                            out.extend(_flatten(getattr(c, "content", None)
+                                                or getattr(c, "nodes", None) or []))
+                    return out
+
+                inner = (getattr(comp, "nodes", None)
+                         if cname == "Nodes" else [comp])
+                chunks: list[str] = []
+                for nd in (inner or []):
+                    parts = _flatten(getattr(nd, "content", None) or [])
+                    line = "".join(parts).strip()
+                    if line:
+                        chunks.append(line)
+                if chunks:
+                    text_parts.append("\n".join(chunks))
+                    degraded.append(f"{cname}→文本")
+                else:
+                    log.warning("[adapter] %s 展开后为空，忽略", cname)
+                continue
             else:
                 log.warning("[adapter] 未支持的组件 %s，忽略", cname)
                 obs.failure("adapter", "UNSUPPORTED_COMPONENT", trace=tid,
