@@ -3135,6 +3135,10 @@ class SingleWindowSender:
                 log.exception("[SINGLE] 输入框聚焦/清草稿失败")
                 return False
             drafted = False
+            # 2026-12-14：粘贴前先记下已有草稿数。发图前已 Ctrl+A Delete，
+            # 正常应为 0；万一没清干净（或上次残留），基线能防止「多粘一个」。
+            base = self._draft_count(inp)
+            base = 0 if base is None else base
             # 先给无焦点粘贴一个短窗口：前台窗口通常一次就出草稿；后台窗口
             # 会被前台锁吞掉，连续两次没有就转真实点击，不空耗 12 秒。
             for attempt in range(2):
@@ -3143,10 +3147,23 @@ class SingleWindowSender:
                 except Exception:  # noqa: BLE001
                     log.exception("[SINGLE] UIA 粘贴投递失败（第 %d 次）", attempt + 1)
                     break
-                drafted = self._uia_has_draft(inp, wait=1.2)
-                log.debug("[SINGLE] 图片粘贴第 %d 次，草稿=%s", attempt + 1, drafted)
+                drafted = self._uia_has_draft(inp, wait=1.2, expect=base + 1)
+                log.debug("[SINGLE] 图片粘贴第 %d 次，草稿=%s（期望 %d 个）",
+                          attempt + 1, drafted, base + 1)
                 if drafted:
                     break
+                # 多粘了（cnt > base+1）：说明上一次其实成功了只是没读到。
+                # 立刻清空，回到干净状态再试，别让两张图叠在输入框里。
+                cnt = self._draft_count(inp)
+                if cnt is not None and cnt > base + 1:
+                    log.warning("[SINGLE] 输入框草稿 %d 个（期望 %d），清空重来",
+                                cnt, base + 1)
+                    try:
+                        inp.SendKeys("{Ctrl}a{Delete}", waitTime=0.15)
+                        time.sleep(0.2)
+                    except Exception:  # noqa: BLE001
+                        log.exception("[SINGLE] 清空多余草稿失败")
+                    base = self._draft_count(inp) or 0
             if not drafted:
                 # 2026-12-05：控件级 SetFocus/SendKeys 在微信被别的程序压到后台时
                 # 收不到键态（日志「输入框里没出现图片草稿」）。真实点击一次输入框
@@ -3162,16 +3179,30 @@ class SingleWindowSender:
                         inp.SendKeys("{Ctrl}a{Delete}", waitTime=0.1)
                     except Exception as e:  # noqa: BLE001
                         log.warning("[SINGLE] 点击激活后聚焦输入框失败：%s", e)
+                    # 2026-12-14：同主路径，按「基线+1」精确判定，多粘了清空重来。
+                    base2 = self._draft_count(inp)
+                    base2 = 0 if base2 is None else base2
                     for attempt in range(2):
                         try:
                             inp.SendKeys("{Ctrl}v", waitTime=0.1)
                         except Exception as e:  # noqa: BLE001
                             log.warning("[SINGLE] 点击激活后粘贴失败（第 %d 次）：%s", attempt + 1, e)
                             break
-                        drafted = self._uia_has_draft(inp, wait=4.0)
-                        log.info("[SINGLE] 点击激活后图片粘贴第 %d 次，草稿=%s", attempt + 1, drafted)
+                        drafted = self._uia_has_draft(inp, wait=4.0, expect=base2 + 1)
+                        log.info("[SINGLE] 点击激活后图片粘贴第 %d 次，草稿=%s（期望 %d 个）",
+                                 attempt + 1, drafted, base2 + 1)
                         if drafted:
                             break
+                        cnt2 = self._draft_count(inp)
+                        if cnt2 is not None and cnt2 > base2 + 1:
+                            log.warning("[SINGLE] 输入框草稿 %d 个（期望 %d），清空重来",
+                                        cnt2, base2 + 1)
+                            try:
+                                inp.SendKeys("{Ctrl}a{Delete}", waitTime=0.15)
+                                time.sleep(0.2)
+                            except Exception:  # noqa: BLE001
+                                log.exception("[SINGLE] 清空多余草稿失败")
+                            base2 = self._draft_count(inp) or 0
             if not drafted:
                 log.warning("[SINGLE] 输入框里没出现图片草稿，不回车（会话=%s）", contact)
                 self._clear_input(kids, inp)
@@ -3336,25 +3367,44 @@ class SingleWindowSender:
             log.warning("[SINGLE] 点击输入框激活失败：%s", e)
             return False
 
-    def _uia_has_draft(self, edit, wait: float = 4.0) -> bool:
-        """轮询输入框 Value 是否出现 U+FFFC（图片/文件草稿的对象替换符）。
+    @staticmethod
+    def _draft_count(edit) -> int | None:
+        """输入框里 U+FFFC（图片/文件草稿占位符）的个数；读不到返回 None。"""
+        try:
+            val = edit.GetValuePattern().Value or ""
+        except Exception:  # noqa: BLE001
+            return None
+        return val.count("\ufffc")
+
+    def _uia_has_draft(self, edit, wait: float = 4.0,
+                       expect: int | None = None) -> bool:
+        """轮询输入框是否出现图片草稿。
+
+        2026-12-14 事故（连发多图重复）：原来只判「Value 里有 U+FFFC」，
+        第一次粘贴其实成功了但 1.2s 内没读到，就再粘一次 → 输入框里两个
+        占位符 → 回车发出两张一样的图。主人实测「最后两张图连发两次」。
+        现在传 expect（期望占位符个数，通常是基线+1）时，必须**正好等于**
+        才算成功；多粘了会被判定为不匹配，由调用方清空重来。
 
         控件不暴露 Value 时返回 True（不误拦，交给回车后的列表校验兜底）。
         """
         deadline = time.time() + wait
         while time.time() < deadline:
-            try:
-                val = edit.GetValuePattern().Value
-            except Exception:  # noqa: BLE001
+            cnt = self._draft_count(edit)
+            if cnt is None:
                 return True
-            if val and "\ufffc" in val:
+            if expect is not None:
+                if cnt == expect:
+                    return True
+            elif cnt > 0:
                 return True
             time.sleep(0.25)
-        try:
-            val = edit.GetValuePattern().Value
-        except Exception:  # noqa: BLE001
+        cnt = self._draft_count(edit)
+        if cnt is None:
             return True
-        return bool(val and "\ufffc" in val)
+        if expect is not None:
+            return cnt == expect
+        return cnt > 0
 
     # ── 剪贴板（图片发送用；文本内容发完还原） ──────────────────────────────
     def _clipboard_set_hdrop(self, path: str) -> bool:

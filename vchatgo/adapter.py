@@ -1097,6 +1097,11 @@ class VchatGOAdapter(Platform):
                 key = f"image:{idx}"
                 if key in sent or not Path(path).is_file():
                     continue
+                # 2026-12-14 主人实测：连发多图时最后两张重复。根因是单窗发送器
+                # 靠剪贴板粘贴，前一张刚发完剪贴板还没稳，下一张立刻粘会串。
+                # 每张之间留出间隔（第 2 张起），让微信把上一张落定。
+                if idx > 0:
+                    await asyncio.sleep(0.8)
                 if not await asyncio.to_thread(sender.send_image, target, path):
                     return False, f"图片发送失败：{Path(path).name}"
                 await self._outbox_mark_part(item, key)
