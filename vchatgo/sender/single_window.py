@@ -2732,7 +2732,12 @@ class SingleWindowSender:
         except Exception:  # noqa: BLE001
             pass
         item = self._find_emoji_item(auto, pop, label)
-        if item is not None and self._emoji_item_visible(auto, pop, item):
+        # 2026-12-14：微信 4.2.1.11 实测——炸弹在面板里能找到（depth=7、
+        # IsOffscreen=False），但 `_emoji_item_visible` 依赖 EmoticonPageGridView
+        # 的矩形，网格算偏就把「看得见的炸弹」判成不可见，于是去滚动/翻搜索页，
+        # 8 秒后报「没点中 炸弹」。改成先直接点一次：点不中 click_and_check
+        # 自然会返回 False，比预判更可靠，也少绕两条兜底路径。
+        if item is not None:
             if click_and_check(item):
                 return True
 
@@ -2741,7 +2746,7 @@ class SingleWindowSender:
             self._post_wheel_popover(pop.NativeWindowHandle, -120, 1)
             time.sleep(0.25)
             item = self._find_emoji_item(auto, pop, label)
-            if item is not None and self._emoji_item_visible(auto, pop, item):
+            if item is not None:
                 if click_and_check(item):
                     return True
                 break
@@ -2834,15 +2839,66 @@ class SingleWindowSender:
             return False
 
     def send_native_emoji(self, contact: str, label: str = "炸弹") -> bool:
-        """发一颗微信表情面板里的原生炸弹（同款、带掉落爆炸动效）。
+        """发一颗微信原生炸弹表情（黑弹体+橙色爆炸，带掉落动效）。
 
-        入口只接受「炸弹」这种内置表情名；不会退回 Unicode——退回就等于
-        验收失败（主人 2026-11-29 用截图对比过同款差异）。
+        2026-12-14 主人点破：不用去点表情面板，**直接输入「[炸弹]」文本再回车**，
+        微信发送时会自动转成原生表情（截图核对过：气泡里是表情图不是文字）。
+        原先走「开面板→找 ExpressionCollectItem→点中→校验输入框 Value」那条路，
+        微信 4.2.1.11 上全线失效：面板能开、控件能查到，但点下去输入框 Value
+        一直是空，draft() 判据永远为假，8 秒后报「没点中 炸弹」。
+        改走文本通道后不碰任何坐标、不依赖控件结构，微信改版也不会再坏。
+
+        只在微信**不认**这个短码时才回退到旧的面板点击路径。
         """
         with self._lock:
             if not self._keep_window and not self._require_bot_window():
                 return False
             self._sweep_onscreen()
+            try:
+                hw = self._target(contact, passive=True)
+            except WindowLost:
+                return False
+            if not hw or not _same_name(self._label(hw), contact):
+                return False
+            inp, msgs = self._controls(hw)
+            if inp is None or msgs is None:
+                log.warning("[SINGLE] 原生表情：%s 没有输入框/消息列表", contact)
+                return False
+            # 文本通道：输入 [炸弹] → 回车 → 校验消息列表出现新气泡。
+            before = self._tail(msgs)
+            try:
+                self._clear_input([hw] + self._render_children(hw), inp)
+                inp.SetFocus()
+                inp.SendKeys(f"[{label}]", waitTime=0.05)
+                time.sleep(0.35)
+                drafted = bool(inp.GetValuePattern().Value or "")
+            except Exception as exc:  # noqa: BLE001
+                log.warning("[SINGLE] 原生表情：文本通道写入失败 %s", exc)
+                drafted = False
+            if drafted:
+                try:
+                    inp.SendKeys("{Enter}", waitTime=0.1)
+                except Exception as exc:  # noqa: BLE001
+                    log.warning("[SINGLE] 原生表情：文本通道回车失败 %s", exc)
+                    drafted = False
+            if drafted:
+                deadline = time.time() + 6.0
+                while time.time() < deadline:
+                    time.sleep(0.5)
+                    _, msgs2 = self._controls(hw)
+                    if self._tail(msgs2) != before:
+                        log.info("[SINGLE] 原生表情：%s 已发出（文本通道）", label)
+                        return True
+                log.warning("[SINGLE] 原生表情：%s 文本通道发送后消息列表没变化", label)
+            # 兜底：文本通道没成，才走旧的面板点击路径。
+            # 注意锁：_send_emoji_via_panel 内部要拿 self._lock，
+            # 这里必须先出 with 块再调，否则 threading.Lock 不可重入会死锁。
+            log.info("[SINGLE] 原生表情：文本通道未成，回退面板点击路径")
+        return self._send_emoji_via_panel(contact, label)
+
+    def _send_emoji_via_panel(self, contact: str, label: str = "炸弹") -> bool:
+        """旧路径：打开表情面板点中目标表情（微信 4.2.1 起基本失效，仅作兜底）。"""
+        with self._lock:
             try:
                 hw = self._target(contact, passive=True)
             except WindowLost:
