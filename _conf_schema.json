@@ -76,6 +76,26 @@
     "type": "bool",
     "default": false
   },
+  "tree_heal_enabled": {
+    "description": "UIA 树自愈：微信的 Qt accessibility gate 是限时租约（实测 12~34 秒会塌成空壳），开启后后台巡检发现树塌就自动唤醒恢复，避免「有时能发有时发不出」",
+    "type": "bool",
+    "default": true
+  },
+  "tree_heal_interval": {
+    "description": "树自愈巡检间隔（秒）。必须明显小于最短租约 12 秒，默认 5 秒；调大能省 CPU 但可能留空窗",
+    "type": "int",
+    "default": 5
+  },
+  "wechat_offline_notify": {
+    "description": "微信鱼掉线时通过 QQ 通知主人（只通知不自启：agent 派生的进程会随会话结束被回收，需手动双击启动）",
+    "type": "bool",
+    "default": true
+  },
+  "wechat_offline_check_sec": {
+    "description": "掉线检测间隔（秒），默认 30；只在状态翻转时发一次通知，不重复刷屏",
+    "type": "int",
+    "default": 30
+  },
   "uia_offscreen_send": {
     "description": "legacy 发送时把窗口停到虚拟屏外再操作（当前默认关闭，single 后端不读这个键）",
     "type": "bool",
@@ -202,9 +222,9 @@
     "default": "wechat_voice"
   },
   "voice_stt_url": {
-    "description": "已停用（保留字段兼容旧配置）：语音发送失败不再自动转写补发，改为把失败上报由上层用原文补发。此字段当前不生效，可留空。",
+    "description": "语音发送失败时的降级转写端点（本地 SenseVoice，OpenAI 兼容 multipart）；失败补发文字，空串=不降级",
     "type": "string",
-    "default": ""
+    "default": "http://127.0.0.1:6191/v1/audio/transcriptions"
   },
   "fullscreen_defer_enabled": {
     "description": "全屏/游戏前台时把媒体消息落盘暂存，退出全屏后自动续发（关闭=旧行为，等 10 分钟后丢弃）",

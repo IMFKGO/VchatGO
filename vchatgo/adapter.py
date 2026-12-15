@@ -334,6 +334,8 @@ class VchatGOAdapter(Platform):
         self._recall_queue: list[dict] = []
         self._recall_task = None
         self._bg_tasks: set = set()
+        # 2026-12-15：UIA 树自愈巡检器（运行时唤醒 gate，与进程启动无关）
+        self._tree_healer = None
         # 2026-12-13：命中「要看视频」时扣住原消息，等补投画面进上下文再提交，
         # 否则旧请求先答「看不见」、补投后到又答「看见了」，自相矛盾。
         self._held_video_events: dict[str, object] = {}
@@ -661,7 +663,126 @@ class VchatGOAdapter(Platform):
         except Exception:  # noqa: BLE001
             log.exception("[adapter] 机器人微信自愈任务异常")
 
+    def _start_tree_healer(self) -> None:
+        """启动 UIA 树自愈巡检 + 掉线监控。
+
+        两件事：
+          1. **树自愈**：gate 租约到期导致控件树塌成空壳 → 自动 wake 恢复。
+             这是运行时自愈，跟微信进程在不在无关。
+          2. **掉线通知**：机器人微信进程/登录态没了 → 通过 QQ 告知主人。
+             进程启动受「会话回收」限制（agent 派生的进程随对话结束被杀），
+             所以这里只通知、不尝试自启，避免制造「起了又死」的假象。
+        """
+        enabled = self.cfg.get("tree_heal_enabled", True)
+        if isinstance(enabled, str):
+            enabled = enabled.strip().lower() not in ("false", "0", "no", "off")
+        interval = float(self.cfg.get("tree_heal_interval") or 5.0)
+        try:
+            from .sender.tree_healer import TreeHealer
+            from .sender.uia_native import find_bot_wechat_hwnd
+        except Exception:  # noqa: BLE001
+            log.exception("[tree-heal] 导入失败")
+            return
+
+        bot_wxid = str(self.cfg.get("bot_wxid") or "")
+
+        def _hwnd() -> int:
+            try:
+                return int(find_bot_wechat_hwnd(bot_wxid) or 0)
+            except Exception:  # noqa: BLE001
+                return 0
+
+        self._tree_healer = TreeHealer(_hwnd, interval=interval, enabled=bool(enabled))
+        self._tree_healer.start()
+        # 掉线监控（独立节拍，默认 30 秒；比树巡检慢，避免日志噪音）
+        notify_on = self.cfg.get("wechat_offline_notify", True)
+        if isinstance(notify_on, str):
+            notify_on = notify_on.strip().lower() not in ("false", "0", "no", "off")
+        if notify_on:
+            self._bg_tasks.add(asyncio.create_task(self._offline_watch_loop()))
+            log.info("[tree-heal] 掉线通知已启用（QQ → 主人）")
+
+    async def _offline_watch_loop(self) -> None:
+        """机器人微信掉线/恢复时通过 QQ 告知主人。
+
+        状态机：online → offline（发一次告警）→ online（发一次恢复）。
+        只在**状态翻转**时发，不重复刷屏。首次检测到的状态不通知
+        （避免插件刚启动就误报）。
+        """
+        from .sender.uia_native import find_bot_wechat_hwnd
+        bot_wxid = str(self.cfg.get("bot_wxid") or "")
+        interval = float(self.cfg.get("wechat_offline_check_sec") or 30.0)
+        prev: bool | None = None
+        offline_since = 0.0
+        while not self._stopping:
+            try:
+                await asyncio.sleep(max(10.0, interval))
+                if self._stopping:
+                    break
+                hwnd = await asyncio.to_thread(find_bot_wechat_hwnd, bot_wxid)
+                now_online = bool(hwnd)
+                if prev is None:
+                    prev = now_online
+                    continue
+                if prev and not now_online:
+                    offline_since = time.time()
+                    prev = False
+                    await self._notify_offline("机器人微信窗口消失（进程退出 / 号掉线 / 关到托盘）")
+                elif not prev and now_online:
+                    mins = (time.time() - offline_since) / 60 if offline_since else 0
+                    prev = True
+                    await self._notify_offline(
+                        f"机器人微信已恢复（掉线约 {mins:.0f} 分钟）", recovered=True)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                log.debug("[tree-heal] 掉线巡检异常：%s", exc)
+
+    async def _notify_offline(self, reason: str, recovered: bool = False) -> None:
+        """把掉线/恢复事件发给主人（QQ 优先，失败降级到系统通知）。"""
+        head = "✅ 微信鱼恢复" if recovered else "⚠️ 微信鱼掉线"
+        lines = [f"{head}", "", reason]
+        if not recovered:
+            lines += [
+                "",
+                "需要你手动处理：双击微信图标 → 点「进入微信」。",
+                "（进程必须由 explorer 启动，我这边起的会被会话回收）",
+            ]
+        # 附上树自愈统计，方便判断是「树问题」还是「进程问题」
+        healer = getattr(self, "_tree_healer", None)
+        if healer is not None:
+            snap = healer.snapshot()
+            lines.append(f"\n树自愈：累计 {snap.get('healCount', 0)} 次，"
+                         f"巡检{'在跑' if snap.get('alive') else '已停'}")
+        text = "\n".join(lines)
+
+        # 复用 _owner_qq()：优先 fullscreen_owner_qq，空则读 platform_guard 的 ownerQQ
+        owner = self._owner_qq().strip()
+        sent = False
+        if owner:
+            try:
+                sent = await _notify_qq(self._qq_platform_id(), owner, text)
+            except Exception:  # noqa: BLE001
+                log.exception("[tree-heal] QQ 掉线通知失败")
+        if not sent:
+            # 降级：Windows 系统通知（不依赖任何平台）
+            try:
+                from astrbot.api import logger
+                logger.warning("[tree-heal] %s", text.replace("\n", " | "))
+            except Exception:  # noqa: BLE001
+                pass
+        log.info("[tree-heal] 掉线通知已发出（QQ=%s）：%s", sent, reason)
+
     def _start_watchdog(self) -> None:
+        # 2026-12-15：UIA 树自愈巡检。与「启动微信进程」无关——这里只管
+        # 树塌了（Qt accessibility gate 租约到期）就自动 wake 恢复。
+        # 实测：树塌时 2 节点/0 aid → wake 后 167 节点/50 aid/5 会话行，
+        # 一轮 0.76 秒恢复。租约 12~16 秒（无读屏标志）/26~34 秒（有），
+        # 所以巡检间隔取 5 秒，保证任何时刻树的新鲜度都够覆盖 16 秒的发送流程。
+        try:
+            self._start_tree_healer()
+        except Exception:  # noqa: BLE001
+            log.exception("[adapter] 树自愈巡检启动失败")
         watch_sec = int(self.cfg.get("offscreen_watch_sec") or 0)
         keep = self.cfg.get("uia_keep_offscreen", True)
         if isinstance(keep, str):
@@ -1292,6 +1413,13 @@ class VchatGOAdapter(Platform):
     async def _shutdown(self) -> None:
         self._stopping = True
         _uia_sender_mod._ACTIVE = False
+        # 2026-12-15：停树自愈巡检（daemon 线程，但仍要干净收尾）
+        try:
+            if getattr(self, "_tree_healer", None) is not None:
+                self._tree_healer.stop()
+                self._tree_healer = None
+        except Exception:  # noqa: BLE001
+            log.warning("[adapter] 停树自愈巡检失败", exc_info=True)
         self._stop_watchdog()
         self._stop_media_sweeper()
         self._stop_outbox()

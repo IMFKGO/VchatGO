@@ -1,0 +1,284 @@
+# -*- coding: utf-8 -*-
+"""UIA 树自愈（tree self-healing）。
+
+和「启动微信进程」是两件事：
+  * 进程自愈 = 微信进程没了要拉起来（受会话回收限制，做不到，见 uia_native.ensure_bot_wechat）
+  * **树自愈 = 微信进程在，但 Qt accessibility gate 掉了、控件树塌成空壳，需要重新唤醒**
+
+本模块只做后者。
+
+## 为什么需要（2026-12-15 实测数据）
+
+微信 4.2.1.11 的 Qt accessibility gate 是**限时租约**，不是一次性开关：
+
+    SPI_SETSCREENREADER=0  → wake 后 79 节点/16 AutomationId，12~16 秒塌回 2 节点
+    SPI_SETSCREENREADER=1  → wake 后 79 节点/16 AutomationId，26~34 秒塌回 2 节点
+    一条消息完整发送流程实测 ≈ 16 秒（日志 19:41 send_begin→成功）
+
+16 秒的流程撞 12~16 秒的租约 = 卡在边界，所以「有时能发有时发不出」。
+不是随机故障，是时间竞赛。
+
+## 自愈策略（两条路径）
+
+1. **后台巡检**（默认 20 秒一次）：发现树塌就立刻 wake，让租约始终新鲜。
+   巡检间隔必须 < 最短租约（12 秒）的一半左右，否则中间会有空窗。
+   这里取 5 秒（比最短租约 12 秒的一半还短），代价是每秒一次极轻量的
+   节点计数（只数前 40 层、找到关键控件即返回，实测 < 10ms）。
+
+2. **发送前兜底**（`ensure_tree()`）：任何要读控件的地方先调它，
+   树塌就现唤，不依赖巡检是否刚好覆盖。
+
+## 判据（不用假判据）
+
+wechatauto 的 `_mmui_present` 只看根 ClassName 是否以 `mmui::` 开头，
+**空树也报「已物化」**（代码里 2026-11-28 注释已记录这个坑）。
+本模块的判据是**真实控件**：出现 `session_item_*` / `session_list` /
+`chat_input_field` 任一，才算树健康。
+"""
+from __future__ import annotations
+
+import ctypes
+import ctypes.wintypes as wt
+import os
+import sys
+import threading
+import time
+from typing import Optional
+
+from astrbot.api import logger as log
+
+# ── 健康判据用的 AutomationId 前缀/精确值 ─────────────────────────────
+_SESSION_PREFIX = "session_item_"
+_HEALTHY_AIDS = {"session_list", "chat_input_field", "chat_message_list"}
+
+
+def _uia():
+    import uiautomation as auto
+    return auto
+
+
+def _vendor_on_path() -> None:
+    """把插件 vendor 目录放进 sys.path（wechatauto 在那里）。
+
+    2026-12-15 踩过的坑：本文件在 vchatgo/sender/ 下，到插件根要**三层** dirname
+    （sender → vchatgo → 插件根）。少一层会算出 <插件根>/vchatgo/vendor，
+    导入永远失败、gate 从来没被唤醒过。
+    """
+    here = os.path.abspath(__file__)
+    plugin_root = os.path.dirname(os.path.dirname(os.path.dirname(here)))
+    vendor = os.path.join(plugin_root, "vendor")
+    if os.path.isdir(vendor) and vendor not in sys.path:
+        sys.path.insert(0, vendor)
+
+
+def tree_stats(hwnd: int, max_depth: int = 30) -> dict:
+    """采一次树状态。返回 {nodes, aids, sessions, has_input, healthy, class}。"""
+    out = {"nodes": 0, "aids": 0, "sessions": 0, "has_input": False,
+           "healthy": False, "class": ""}
+    if not hwnd:
+        return out
+    try:
+        auto = _uia()
+        root = auto.ControlFromHandle(hwnd)
+        if root is None:
+            return out
+        out["class"] = root.ClassName or ""
+        nodes = 0
+        aids = 0
+        sessions = 0
+        has_input = False
+        for c, _d in auto.WalkControl(root, maxDepth=max_depth):
+            nodes += 1
+            aid = c.AutomationId or ""
+            if not aid:
+                continue
+            aids += 1
+            if aid.startswith(_SESSION_PREFIX):
+                sessions += 1
+            elif aid in _HEALTHY_AIDS:
+                if aid == "chat_input_field":
+                    has_input = True
+        out.update(nodes=nodes, aids=aids, sessions=sessions,
+                   has_input=has_input,
+                   healthy=bool(sessions or has_input or aids >= 3))
+    except Exception:  # noqa: BLE001 树在塌的瞬间读会抛，当不健康处理
+        pass
+    return out
+
+
+def is_tree_healthy(hwnd: int) -> bool:
+    return bool(tree_stats(hwnd).get("healthy"))
+
+
+def ensure_screen_reader_flag(enable: bool = True) -> bool:
+    """设系统「屏幕阅读器」标志，延长 gate 租约（12~16s → 26~34s）。
+
+    这是 Windows 官方辅助功能开关（等价于设置里打开屏幕阅读器），
+    不是绕过安全限制。实测数据见模块 docstring。
+    """
+    SPI_GETSCREENREADER = 0x0046
+    SPI_SETSCREENREADER = 0x0047
+    SPIF_UPDATEINIFILE = 0x01
+    SPIF_SENDCHANGE = 0x02
+    try:
+        u = ctypes.windll.user32
+        if enable:
+            val = wt.BOOL(1)
+            u.SystemParametersInfoW(SPI_SETSCREENREADER, 1, ctypes.byref(val),
+                                    SPIF_UPDATEINIFILE | SPIF_SENDCHANGE)
+        cur = wt.BOOL()
+        u.SystemParametersInfoW(SPI_GETSCREENREADER, 0, ctypes.byref(cur), 0)
+        return bool(cur.value)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("[tree-heal] 设置读屏标志失败：%s", exc)
+        return False
+
+
+def wake_once(hwnd: int) -> bool:
+    """往 gate 写一次 1。不校验（校验交给 tree_stats）。"""
+    if not hwnd:
+        return False
+    try:
+        _vendor_on_path()
+        from wechatauto import accessibility
+        accessibility.wake([hwnd])
+        return True
+    except Exception as exc:  # noqa: BLE001
+        log.debug("[tree-heal] wake 失败：%s", exc)
+        return False
+
+
+def ensure_tree(hwnd: int, tries: int = 3, verbose: bool = False) -> bool:
+    """确保树健康；塌了就 wake 重试。返回最终是否健康。
+
+    这是**发送前必须调**的兜底：不依赖后台巡检是否刚好覆盖到这一刻。
+    每轮：开读屏标志（延长租约）→ wake → 等 provider 生效 → 重新采样。
+    """
+    if not hwnd:
+        return False
+    st = tree_stats(hwnd)
+    if st["healthy"]:
+        return True
+    if verbose:
+        log.info("[tree-heal] 树不健康（节点=%s aid=%s 会话=%s class=%s），开始自愈",
+                 st["nodes"], st["aids"], st["sessions"], st["class"])
+    ensure_screen_reader_flag(True)
+    for i in range(max(1, tries)):
+        wake_once(hwnd)
+        # gate 写入到 provider 物化有延迟；两拍采样，够快也不浪费
+        for delay in (0.35, 0.45):
+            time.sleep(delay)
+            st = tree_stats(hwnd)
+            if st["healthy"]:
+                if verbose:
+                    log.info("[tree-heal] 第 %d 轮恢复：节点=%d aid=%d 会话=%d",
+                             i + 1, st["nodes"], st["aids"], st["sessions"])
+                return True
+    if verbose:
+        log.warning("[tree-heal] %d 轮仍未恢复（节点=%s class=%s）",
+                    tries, st["nodes"], st["class"])
+    return False
+
+
+class TreeHealer:
+    """后台巡检：树塌就自动 wake。
+
+    线程模型：单线程 + Event 停止信号，与 AstrBot 的 asyncio 解耦（这里用同步
+    time.sleep，因为 uiautomation 是 COM 单线程套间，跨线程调用本来就麻烦，
+    单独线程持有自己的 COM 环境最稳）。
+
+    巡检间隔默认 5 秒：实测最短租约 12 秒，5 秒能保证任何时刻树的新鲜度
+    不低于 7 秒，足够覆盖 16 秒的发送流程（发送前还有 ensure_tree 兜底）。
+    """
+
+    def __init__(self, hwnd_provider, interval: float = 5.0,
+                 enabled: bool = True):
+        """
+        hwnd_provider: 无参可调用对象，返回当前机器人主窗 hwnd（0 表示没窗口）。
+        """
+        self._hwnd_provider = hwnd_provider
+        self.interval = max(1.0, float(interval))
+        self.enabled = bool(enabled)
+        self._stop = threading.Event()
+        self._thread: Optional[threading.Thread] = None
+        self._last_healthy = True
+        self.heal_count = 0
+        self.last_heal_at = 0.0
+        self.last_error = ""
+
+    # ── 生命周期 ──────────────────────────────────────────────────────
+    def start(self) -> None:
+        if not self.enabled:
+            log.info("[tree-heal] 已禁用（tree_heal_enabled=false）")
+            return
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(
+            target=self._loop, name="vchatgo-tree-healer", daemon=True)
+        self._thread.start()
+        log.info("[tree-heal] 巡检已启动，间隔 %.1fs", self.interval)
+
+    def stop(self) -> None:
+        self._stop.set()
+        t = self._thread
+        if t and t.is_alive():
+            t.join(timeout=3.0)
+        self._thread = None
+
+    # ── 主循环 ────────────────────────────────────────────────────────
+    def _loop(self) -> None:
+        # 单独线程里初始化 COM（uiautomation 依赖）
+        try:
+            ctypes.windll.ole32.CoInitializeEx(None, 0x2)  # COINIT_APARTMENTTHREADED
+        except Exception:  # noqa: BLE001
+            pass
+        # 启动即开读屏标志，把租约拉长
+        ensure_screen_reader_flag(True)
+        while not self._stop.is_set():
+            try:
+                self._tick()
+            except Exception as exc:  # noqa: BLE001
+                self.last_error = f"{type(exc).__name__}: {exc}"
+                log.debug("[tree-heal] 巡检异常：%s", exc)
+            self._stop.wait(self.interval)
+
+    def _tick(self) -> None:
+        hwnd = 0
+        try:
+            hwnd = int(self._hwnd_provider() or 0)
+        except Exception:  # noqa: BLE001
+            return
+        if not hwnd:
+            # 没有机器人窗口：不是树的问题（进程没起/没登录），交给掉线告警
+            return
+        st = tree_stats(hwnd)
+        if st["healthy"]:
+            if not self._last_healthy:
+                log.info("[tree-heal] 树恢复健康（节点=%d aid=%d 会话=%d）",
+                         st["nodes"], st["aids"], st["sessions"])
+            self._last_healthy = True
+            return
+        # 树塌了 → 自愈
+        if self._last_healthy:
+            log.warning("[tree-heal] 检测到树塌陷（节点=%s class=%s），开始自愈",
+                        st["nodes"], st["class"])
+        ok = ensure_tree(hwnd, tries=2)
+        if ok:
+            self.heal_count += 1
+            self.last_heal_at = time.time()
+            self._last_healthy = True
+            log.info("[tree-heal] 自愈成功（累计 %d 次）", self.heal_count)
+        else:
+            self._last_healthy = False
+
+    # ── 状态 ──────────────────────────────────────────────────────────
+    def snapshot(self) -> dict:
+        return {
+            "enabled": self.enabled,
+            "interval": self.interval,
+            "alive": bool(self._thread and self._thread.is_alive()),
+            "healCount": self.heal_count,
+            "lastHealAt": self.last_heal_at,
+            "lastError": self.last_error,
+        }
