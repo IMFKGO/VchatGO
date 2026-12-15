@@ -2139,27 +2139,36 @@ class VchatGOAdapter(Platform):
             s = str(item or "").strip()
             if not s:
                 continue
-            # 2026-11-29：模型可能把 code 直接写「炸弹」而不是「[炸弹]」，
-            # 裸名字也认，别逼它记括号格式。
+            # 2026-12-15：微信内置表情码是开放的——[微笑]/[旺柴]/[让我看看]/
+            # [社会社会]/[加油加油] 都靠微信自己识别，插件不该维护白名单。
+            # 原来只放行 1~6 字、且裸名字（不带括号）一律拒绝，等于把「所有表情」
+            # 卡成了一小撮别名。现在统一成：别名优先 → 其余 1~8 字名字原样透传。
+            # 也与入站正则 \[[^\[\]\n]{1,8}\] 的上限对齐。
             if s in cls._EMOJI_ALIASES:
                 tokens.append(cls._EMOJI_ALIASES[s])
-            elif s.startswith("[") and s.endswith("]"):
-                name = s[1:-1].strip()
-                # 微信没有 [流汗黄豆]/[滑稽] 这种码；映射到 Unicode，走 send_text 渲染。
-                if name in cls._EMOJI_ALIASES:
-                    tokens.append(cls._EMOJI_ALIASES[name])
-                elif name == "💣":
-                    tokens.append(cls._NATIVE_BOMB)
-                elif re.fullmatch(r"[^\[\]\n]{1,6}", name):
-                    tokens.append(f"[{name}]")
-            elif len(s) <= 4 and not re.search(r"[\w\u4e00-\u9fff]", s):
-                # Unicode emoji / 符号：😅、🌹、🙏、❤️ 等。
-                # 炸弹不能按 Unicode 发：微信表情面板的原生炸弹是另一套资源，
-                # 只有点面板才带掉落爆炸动效；💣 也转成原生哨兵。
-                tokens.append(cls._NATIVE_BOMB if s == "💣" else s)
-            else:
-                raise ValueError(f"不认识的表情码：{s}")
-        if not tokens or len(tokens) > 6:
+                continue
+            name = s[1:-1].strip() if s.startswith("[") and s.endswith("]") else s
+            if name in cls._EMOJI_ALIASES:
+                tokens.append(cls._EMOJI_ALIASES[name])
+                continue
+            if name == "💣":
+                tokens.append(cls._NATIVE_BOMB)
+                continue
+            # Unicode emoji / 符号：😅、🌹、🙏、❤️ 等（无中文、无字母数字）。
+            # 炸弹不能按 Unicode 发：微信表情面板的原生炸弹是另一套资源，
+            # 只有点面板才带掉落爆炸动效；💣 也转成原生哨兵。
+            if len(s) <= 4 and not re.search(r"[\w\u4e00-\u9fff]", s):
+                tokens.append(s)
+                continue
+            # 任意微信表情名，裸名字也认（模型常漏括号），统一包成 [name]。
+            # 微信不认识的名字会退化成纯文本，不会报错、不会发出错东西。
+            if re.fullmatch(r"[^\[\]\n\s]{1,8}", name):
+                tokens.append(f"[{name}]")
+                continue
+            raise ValueError(f"不认识的表情码：{s}（表情名最多 8 个字）")
+        if not tokens:
+            raise ValueError("没解析出表情码")
+        if len(tokens) > 3:
             raise ValueError("表情最多 3 个一组，别堆成串")
         return tokens
 
