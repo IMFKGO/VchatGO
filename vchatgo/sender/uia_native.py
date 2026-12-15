@@ -244,16 +244,22 @@ class NativeWindows:
         # 2026-12-08 19:58 主人「两个屏一个都别占」：DPI 感知因进程而异
         # （独立进程 _dpi_scale=1.0，AstrBot 进程可能 0.8），猜坐标永远对不齐。
         # 改成**按实测 GetWindowRect 迭代**：只要右边界还越过副屏左边界，
-        # 就按实际差值再往左推，最多 6 轮，直到真的两块屏都不占。
-        # 不能停出虚拟桌面太远，DWM 会停止渲染导致 PostMessage 假成功。
+        # 就按实际差值再往左推，最多 6 轮。
+        #
+        # 2026-12-15 复发修复：原目标是右边界 ≤ x_virtual - 24（虚拟屏外 24px），
+        # 与上面那句「不能停出虚拟桌面太远，DWM 会停止渲染」直接矛盾——实测
+        # 把窗口推到 -2145（虚拟屏 left=-1080），UIA 树只剩 MMUIRenderSubWindow
+        # 空壳，session_item_/chat_input_field 全读不到，发送永久失败。
+        # 现在目标改为「右边界贴住虚拟屏左边缘」（x_virtual），即整窗落在
+        # 虚拟屏内最左、不占任何一块屏的可见区，但仍被 DWM 渲染。
         for _ in range(6):
             try:
                 cur = wintypes.RECT()
                 if not self.user32.GetWindowRect(hwnd, ctypes.byref(cur)):
                     break
-                if cur.right <= x_virtual - 24:
+                if cur.right <= x_virtual:
                     break
-                delta = cur.right - (x_virtual - 24)
+                delta = cur.right - x_virtual
                 self.user32.SetWindowPos(hwnd, 0, cur.left - delta, cur.top, 0, 0,
                                          0x0001 | 0x0010 | 0x0004)
                 time.sleep(0.12)
