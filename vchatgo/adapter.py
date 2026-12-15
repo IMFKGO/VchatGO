@@ -764,14 +764,51 @@ class VchatGOAdapter(Platform):
                 sent = await _notify_qq(self._qq_platform_id(), owner, text)
             except Exception:  # noqa: BLE001
                 log.exception("[tree-heal] QQ 掉线通知失败")
+        # 2026-12-16：QQ 不通时补发 Windows 系统通知（真 Toast，不是只写日志）。
+        # 之前这里只 log.warning，等于没通知——主人报「系统通知失败」就是它。
+        # 实现抄 platform_guard._toast（同一套 WinRT API），保证能弹出来。
         if not sent:
-            # 降级：Windows 系统通知（不依赖任何平台）
-            try:
-                from astrbot.api import logger
-                logger.warning("[tree-heal] %s", text.replace("\n", " | "))
-            except Exception:  # noqa: BLE001
-                pass
+            await self._system_toast("微信鱼掉线" if not recovered else "微信鱼恢复", reason)
         log.info("[tree-heal] 掉线通知已发出（QQ=%s）：%s", sent, reason)
+
+    async def _system_toast(self, title: str, body: str) -> bool:
+        """Windows 系统通知（Toast）。不依赖任何 IM 平台，QQ 挂了也能提醒。"""
+        import base64
+        import subprocess
+        from xml.sax.saxutils import escape
+
+        title_xml = escape(str(title)[:80])
+        body_xml = escape(str(body)[:400])
+        script = (
+            "$ErrorActionPreference='Stop';"
+            "[Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime] | Out-Null;"
+            "[Windows.Data.Xml.Dom.XmlDocument,Windows.Data.Xml.Dom.XmlDocument,ContentType=WindowsRuntime] | Out-Null;"
+            "$xml = New-Object Windows.Data.Xml.Dom.XmlDocument;"
+            f"$xml.LoadXml('<toast><visual><binding template=\"ToastGeneric\">"
+            f"<text>{title_xml}</text><text>{body_xml}</text></binding></visual></toast>');"
+            "$toast = [Windows.UI.Notifications.ToastNotification]::new($xml);"
+            "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('微信鱼').Show($toast);"
+        )
+        encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
+        exe = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+        if not Path(exe).exists():
+            exe = "powershell.exe"
+        try:
+            proc = await asyncio.to_thread(
+                subprocess.run,
+                [exe, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
+                capture_output=True, timeout=20,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            )
+            if proc.returncode != 0:
+                log.warning("[tree-heal] 系统通知返回 %s：%s", proc.returncode,
+                            (proc.stderr or b"").decode("utf-8", "ignore")[:200])
+                return False
+            log.info("[tree-heal] 已发系统通知：%s", title)
+            return True
+        except Exception as exc:  # noqa: BLE001
+            log.warning("[tree-heal] 系统通知失败：%s", exc)
+            return False
 
     def _start_watchdog(self) -> None:
         # 2026-12-15：UIA 树自愈巡检。与「启动微信进程」无关——这里只管
