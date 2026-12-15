@@ -82,9 +82,9 @@
     "default": true
   },
   "tree_heal_interval": {
-    "description": "树自愈巡检间隔（秒）。必须明显小于最短租约 12 秒，默认 5 秒；调大能省 CPU 但可能留空窗",
+    "description": "树自愈巡检间隔（秒）。树正常运行时不会自己塌（实测 90 秒纯读不塌），巡检只是兜底，健康时纯读不唤醒，默认 10 秒足够",
     "type": "int",
-    "default": 5
+    "default": 10
   },
   "wechat_offline_notify": {
     "description": "微信鱼掉线时通过 QQ 通知主人（只通知不自启：agent 派生的进程会随会话结束被回收，需手动双击启动）",

@@ -676,7 +676,7 @@ class VchatGOAdapter(Platform):
         enabled = self.cfg.get("tree_heal_enabled", True)
         if isinstance(enabled, str):
             enabled = enabled.strip().lower() not in ("false", "0", "no", "off")
-        interval = float(self.cfg.get("tree_heal_interval") or 5.0)
+        interval = float(self.cfg.get("tree_heal_interval") or 10.0)
         try:
             from .sender.tree_healer import TreeHealer
             from .sender.uia_native import find_bot_wechat_hwnd
@@ -772,42 +772,26 @@ class VchatGOAdapter(Platform):
         log.info("[tree-heal] 掉线通知已发出（QQ=%s）：%s", sent, reason)
 
     async def _system_toast(self, title: str, body: str) -> bool:
-        """Windows 系统通知（Toast）。不依赖任何 IM 平台，QQ 挂了也能提醒。"""
-        import base64
-        import subprocess
-        from xml.sax.saxutils import escape
+        """Windows 系统通知（Toast）。不依赖任何 IM 平台，QQ 挂了也能提醒。
 
-        title_xml = escape(str(title)[:80])
-        body_xml = escape(str(body)[:400])
-        script = (
-            "$ErrorActionPreference='Stop';"
-            "[Windows.UI.Notifications.ToastNotificationManager,Windows.UI.Notifications,ContentType=WindowsRuntime] | Out-Null;"
-            "[Windows.Data.Xml.Dom.XmlDocument,Windows.Data.Xml.Dom.XmlDocument,ContentType=WindowsRuntime] | Out-Null;"
-            "$xml = New-Object Windows.Data.Xml.Dom.XmlDocument;"
-            f"$xml.LoadXml('<toast><visual><binding template=\"ToastGeneric\">"
-            f"<text>{title_xml}</text><text>{body_xml}</text></binding></visual></toast>');"
-            "$toast = [Windows.UI.Notifications.ToastNotification]::new($xml);"
-            "[Windows.UI.Notifications.ToastNotificationManager]::CreateToastNotifier('微信鱼').Show($toast);"
-        )
-        encoded = base64.b64encode(script.encode("utf-16-le")).decode("ascii")
-        exe = r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
-        if not Path(exe).exists():
-            exe = "powershell.exe"
+        2026-12-16 踩坑：`CreateToastNotifier('随便一个名字')` 的 API **永远
+        返回成功**，但 Windows 只给已注册的 AppUserModelID 投递，未注册的直接
+        静默丢弃。实测同一台机器同一时刻：
+            CreateToastNotifier('微信鱼')        → 返回 shown，事件日志无记录 ❌
+            CreateToastNotifier('DSH.WechatFish') → 「delivered to ... on session 1」✅
+        所以必须先用 win_toast.register() 注册 AUMID（注册表 + 带 AUMID 的
+        开始菜单快捷方式，两步缺一不可）。
+        """
         try:
-            proc = await asyncio.to_thread(
-                subprocess.run,
-                [exe, "-NoProfile", "-NonInteractive", "-EncodedCommand", encoded],
-                capture_output=True, timeout=20,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            )
-            if proc.returncode != 0:
-                log.warning("[tree-heal] 系统通知返回 %s：%s", proc.returncode,
-                            (proc.stderr or b"").decode("utf-8", "ignore")[:200])
-                return False
-            log.info("[tree-heal] 已发系统通知：%s", title)
-            return True
+            from .win_toast import toast
+            ok = await asyncio.to_thread(toast, title, body)
+            if ok:
+                log.info("[tree-heal] 已发系统通知：%s", title)
+            else:
+                log.warning("[tree-heal] 系统通知发送失败：%s", title)
+            return ok
         except Exception as exc:  # noqa: BLE001
-            log.warning("[tree-heal] 系统通知失败：%s", exc)
+            log.warning("[tree-heal] 系统通知异常：%s", exc)
             return False
 
     def _start_watchdog(self) -> None:
