@@ -706,21 +706,25 @@ def ensure_bot_wechat(bot_wxid: str, exe: str = "", wait_sec: float = 25.0) -> i
     CREATE_BREAKAWAY_FROM_JOB = 0x01000000
     try:
         import subprocess
-        flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
-        try:
-            proc = subprocess.Popen(
-                [exe_path], cwd=os.path.dirname(exe_path),
-                creationflags=flags | CREATE_BREAKAWAY_FROM_JOB,
-                close_fds=True, stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        except OSError:
-            # 不在 Job 里时 BREAKAWAY 会失败，退一级重试
-            proc = subprocess.Popen(
-                [exe_path], cwd=os.path.dirname(exe_path),
-                creationflags=flags,
-                close_fds=True, stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        log.info("[UIA] 已拉起机器人微信 pid=%s（DETACHED，不随 AstrBot 退出）", proc.pid)
+        # 2026-12-15 实测教训：AstrBot 被守护脚本放在 Job Object 里，
+        # 不带 BREAKAWAY 启动的子进程会留在同一个 Job，**AstrBot 重启时被
+        # 连带终止**（23:17 起的 pid 9008 就是这样在 23:25 AstrBot 重启时
+        # 死掉的，看起来像「微信莫名消失」）。
+        # 所以 BREAKAWAY 失败时**不要回退**——起了也会被带走，只会制造
+        # 「进程在但一会儿就没了」的假象。直接报错，让上层如实提示主人手动启动。
+        flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP | CREATE_BREAKAWAY_FROM_JOB
+        proc = subprocess.Popen(
+            [exe_path], cwd=os.path.dirname(exe_path),
+            creationflags=flags,
+            close_fds=True, stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        log.info("[UIA] 已拉起机器人微信 pid=%s（DETACHED+BREAKAWAY，不随 AstrBot 退出）", proc.pid)
+    except OSError as exc:
+        # BREAKAWAY 被 Job 策略拒绝（ERROR_ACCESS_DENIED）：不再硬起
+        log.warning("[UIA] 拉起微信失败（无法脱离 AstrBot 的 Job，起了也会随 AstrBot 重启被杀）：%s", exc)
+        log.warning("[UIA] 请手动启动机器人微信（双击 Weixin.exe → 点『进入微信』），"
+                    "父进程为 explorer.exe 才不会被会话回收")
+        return 0
     except Exception as exc:  # noqa: BLE001
         log.warning("[UIA] 拉起微信失败：%s", exc)
         return 0
@@ -788,12 +792,18 @@ def wake_uia_gate(hwnd: int, tries: int = 3) -> bool:
         return False
     try:
         import sys as _sys
-        vendor = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "vendor")
+        # 2026-12-15 修：本文件在 vchatgo/sender/ 下，到插件根要**三层** dirname
+        # （sender → vchatgo → 插件根）。原来只写了两层，算出来是
+        # <插件根>/vchatgo/vendor（不存在），于是 AstrBot 进程里 wake 全部
+        # 报 "No module named 'wechatauto'"，gate 从来没被唤醒过。
+        plugin_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        vendor = os.path.join(plugin_root, "vendor")
         if os.path.isdir(vendor) and vendor not in _sys.path:
             _sys.path.insert(0, vendor)
         from wechatauto import accessibility
     except Exception as exc:  # noqa: BLE001
-        log.warning("[UIA] 导入 wechatauto 失败：%s", exc)
+        log.warning("[UIA] 导入 wechatauto 失败（vendor=%s）：%s",
+                    locals().get("vendor", "?"), exc)
         return False
 
     for _ in range(max(1, tries)):

@@ -103,12 +103,17 @@ class SoundpadChannel(VoicePlaybackChannel):
     @staticmethod
     def _running() -> bool:
         try:
+            # 2026-12-15 修：tasklist 输出是 GBK（中文 Windows），text=True
+            # 用 utf-8 解码会在读线程抛 UnicodeDecodeError → 返回 False，
+            # 导致明明 Soundpad 在跑却误判为没跑、又去 Steam 拉一次。
+            # 与同文件 _rc() 的 12-08 修复保持一致：收 bytes 手动解码。
             r = subprocess.run(["tasklist", "/FI", "IMAGENAME eq Soundpad.exe", "/NH"],
-                               capture_output=True, text=True, timeout=10,
+                               capture_output=True, text=False, timeout=10,
                                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+            out = (r.stdout or b"").decode("gbk", errors="replace")
         except Exception:  # noqa: BLE001
             return False
-        return "Soundpad.exe" in (r.stdout or "")
+        return "Soundpad.exe" in out
 
     def _ensure_running(self, timeout: float = 45.0) -> bool:
         if self._running():
