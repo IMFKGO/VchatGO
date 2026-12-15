@@ -37,6 +37,7 @@ _GATE_HELP = (
     "/wxgate list  查看待发\n"
     "/wxgate send <序号|all>  立刻发\n"
     "/wxgate drop <序号|all>  取消\n"
+    "/wxgate notify-test  测试掉线通知（发一条样本，看能不能收到）\n"
     "屏幕空闲时队列会自动发送，不需要确认。"
 )
 
@@ -454,6 +455,31 @@ class VchatGOPlugin(Star):
         if action in ("drop", "取消", "cancel", "delete", "删除"):
             ok, msg = await ad.deferred_drop(spec or "all")
             yield event.plain_result(msg)
+            return
+        # 2026-12-16：掉线通知自检。主人要「自己跑一遍模拟验证」但不占键鼠，
+        # 这里给一条命令，走**真实的** _notify_offline（QQ 优先 → Toast 降级），
+        # 但不真的藏窗口，只是发一条样本通知让你确认能收到。
+        if action in ("notify-test", "通知测试", "notifytest", "测试通知"):
+            lines = ["【微信鱼通知自检】"]
+            try:
+                await ad._notify_offline(
+                    "这是一条自检样本：如果你看到它，说明掉线通知链路是通的。"
+                    "（真实掉线时会自动发这条，并附掉线原因）")
+                lines.append("已按「掉线」样式发出，请检查 QQ / 系统通知。")
+            except Exception as exc:  # noqa: BLE001
+                lines.append(f"掉线样式发送异常：{type(exc).__name__}: {exc}")
+            try:
+                await ad._system_toast("微信鱼通知自检", "系统通知通道测试，看到即正常")
+                lines.append("系统通知（Toast）也已发一条。")
+            except Exception as exc:  # noqa: BLE001
+                lines.append(f"Toast 发送异常：{type(exc).__name__}: {exc}")
+            healer = getattr(ad, "_tree_healer", None)
+            if healer is not None:
+                snap = healer.snapshot()
+                lines.append(
+                    f"树自愈：{'在跑' if snap.get('alive') else '已停'}，"
+                    f"间隔 {snap.get('interval')}s，累计自愈 {snap.get('healCount')} 次")
+            yield event.plain_result("\n".join(lines))
             return
         # 只回一个 ID 也当成确认，少打字。
         if text.startswith("wxg-"):

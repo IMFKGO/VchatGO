@@ -152,11 +152,59 @@ def wake_once(hwnd: int) -> bool:
         return False
 
 
+def reset_gate(hwnd: int, value: int = 0) -> bool:
+    """把 gate 字节写成 value（默认 0），用于**验证自愈**时制造真实塌陷。
+
+    只给自检/诊断用，生产路径不会调。写入的是 wechatauto 已校验过的那条
+    RVA（gate_cache 里 verified 的那个），不重新扫 DLL。
+    """
+    if not hwnd:
+        return False
+    try:
+        _vendor_on_path()
+        from wechatauto import accessibility as acc
+    except Exception as exc:  # noqa: BLE001
+        log.debug("[tree-heal] reset_gate 导入失败：%s", exc)
+        return False
+    try:
+        Gate = acc.AccessibilityGate
+        pid = Gate._pid_from_hwnd(hwnd)
+        if not pid:
+            return False
+        mod = Gate._weixin_dll_module(pid)
+        if not mod:
+            return False
+        base, _size, dll_path = mod
+        rvas = Gate._qaccessible_candidate_rvas(dll_path)
+        if not rvas:
+            return False
+        access = 0x0400 | 0x0010 | 0x0020 | 0x0008  # QUERY|VM_READ|VM_WRITE|VM_OPERATION
+        k32 = ctypes.windll.kernel32
+        handle = k32.OpenProcess(access, False, pid)
+        if not handle:
+            return False
+        try:
+            ok_any = False
+            for rva in rvas[:4]:
+                if Gate._write_process_byte(handle, int(base) + int(rva), int(value) & 0xFF):
+                    ok_any = True
+            return ok_any
+        finally:
+            k32.CloseHandle(handle)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("[tree-heal] reset_gate 失败：%s", exc)
+        return False
+
+
 def ensure_tree(hwnd: int, tries: int = 3, verbose: bool = False) -> bool:
     """确保树健康；塌了就 wake 重试。返回最终是否健康。
 
     这是**发送前必须调**的兜底：不依赖后台巡检是否刚好覆盖到这一刻。
-    每轮：开读屏标志（延长租约）→ wake → 等 provider 生效 → 重新采样。
+    每轮：开读屏标志 → wake → 等 provider 生效 → 按真实控件重新采样。
+
+    注：开读屏标志不是为了「续租」（租约那套结论 2026-12-16 已被证伪，
+    树正常时不会自己塌），而是因为**进程冷启动时 gate 初始为 0**，
+    某些版本还要系统辅助功能标志才会物化 provider。代价很小，留着更稳。
     """
     if not hwnd:
         return False
