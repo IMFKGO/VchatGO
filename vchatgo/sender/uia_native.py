@@ -154,7 +154,12 @@ class NativeWindows:
         width = r.right - r.left
         # 2026-12-08：虚拟桌面之外 DWM 不渲染、Qt 收不到 PostMessage。
         # 统一停在虚拟屏内最左（主屏之外），与 park_offscreen_visible 一致。
-        left = int((x_virtual - width - 24) / _dpi_scale())
+        # 2026-12-15 复发：下面三处又被写成 x_virtual - width - 24，实测把窗口
+        # 停到 -2144（虚拟屏 left=-1080 之外 1064px），UIA 树只剩一个
+        # MMUIRenderSubWindow 空壳、session_item_/chat_input_field 读不到，
+        # 所有发送永久失败。按 8fix169 的结论改回 x_virtual + 8（屏内最左，
+        # 仍被 DWM 渲染，且不占主屏/副屏可见区）。
+        left = int((x_virtual + 8) / _dpi_scale())
         pl.rcNormalPosition = wintypes.RECT(left, r.top, left + width, r.bottom)
         pl.showCmd = 2  # SW_SHOWMINIMIZED
         return self.set_placement(hwnd, pl)
@@ -200,7 +205,8 @@ class NativeWindows:
         # 微信消息库零写入（10:08 实测）。这就是「鱼明明回了却看不到」。
         # 改回 8fix41 验证过的做法：停在虚拟屏内最左（主屏之外、仍被渲染）。
         # 左副屏上是否看得见由调用方的 alpha 层化处理，不再靠停出虚拟桌面。
-        left = int((x_virtual - width - 24) / _dpi_scale())
+        # 2026-12-15 复发修复：见文件顶部 8fix169 注释，改回 x_virtual + 8。
+        left = int((x_virtual + 8) / _dpi_scale())
         y_virtual = self.user32.GetSystemMetrics(77)
         cy = self.user32.GetSystemMetrics(79)
         top = round(r.top)
@@ -272,7 +278,8 @@ class NativeWindows:
         width, top = r.right - r.left, r.top
         # 2026-12-08：虚拟桌面之外 DWM 不渲染、Qt 收不到 PostMessage。
         # 统一停在虚拟屏内最左（主屏之外），与 park_offscreen_visible 一致。
-        left = int((x_virtual - width - 24) / _dpi_scale())
+        # 2026-12-15 复发修复：见文件顶部 8fix169 注释，改回 x_virtual + 8。
+        left = int((x_virtual + 8) / _dpi_scale())
         off.rcNormalPosition = wintypes.RECT(left, top, left + width, r.bottom)
         off.showCmd = 1  # SW_SHOWNORMAL: restore normal state entirely off-screen
         return saved, off
@@ -531,8 +538,8 @@ def _account_dir_evidence(bot_wxid: str) -> dict[int, int]:
     （实测 10 个进程全 AccessDenied / 0 命中），旧判据恒失效，于是退化到
     bot-pid.json 缓存；pid 一变就会认错窗口，把主人号搬去 120,70 置顶、
     再还原前台。实测唯一可靠的是 proc.memory_maps()：
-      pid <owner_pid> → wxid_owner_example_e217（主人，入站 sender）
-      pid <bot_pid> → wxid_bot_example_5c18（机器人，= my_wxid）
+      pid 18456 → wxid_4e58szd9csbp22_e217（主人，入站 sender）
+      pid 20324 → wxid_38iqkyacw54u22_5c18（机器人，= my_wxid）
     bot_wxid 是去掉 _5c18 后缀的前缀，前缀匹配即可。
     """
     evidence: dict[int, int] = {}
