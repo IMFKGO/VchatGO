@@ -2,13 +2,66 @@
 
 面向使用者的版本变更。内部调试记录、测试编号与部署环境信息不属于本文件范围。
 
+## 0.2.3 - 2026-12-16
+
+### UIA 树自愈（新增 `vchatgo/sender/tree_healer.py`）
+
+微信的控件树在**冷启动**时是空壳（根为 `mmui` 但没有会话行/输入框），需要往
+accessibility gate 写一个字节才会物化。以前这件事只在发送时碰运气做，现在独立成模块：
+
+- **后台巡检**：默认 10 秒一次，发现树不健康就自动唤醒恢复。**健康时纯读不打扰**，
+  实测巡检 2 轮 wake 调用 0 次。
+- **发送前兜底** `ensure_tree()`：不依赖巡检是否刚好覆盖到这一刻。
+- **判据用真实控件**（`session_item_*` / `session_list` / `chat_input_field`），
+  不用 `wechatauto._mmui_present` 那个只看根 ClassName 的假判据（空树也报「已物化」）。
+- 真实场景实测：把 gate 写回 0（等同冷启动）→ 树塌成 2 节点 → `ensure_tree()`
+  0.66 秒恢复到 167 节点 / 50 AutomationId / 5 会话行。
+
+### 微信鱼掉线通知（新增）
+
+- 掉线/恢复时通过 **QQ 私聊**告知主人，附掉线原因与树自愈统计。
+  状态机只在**翻转时**发一次，重复掉线不刷屏（实测：在线→掉线→掉线→恢复，只发 2 条）。
+- QQ 通道不通时降级到 **Windows 系统通知**（Toast），不依赖任何 IM 平台。
+- 新增 `/wxgate notify-test`：自检命令，发一条样本通知确认链路通畅。
+- 只通知**不自启**进程：agent 派生的进程会随会话结束被回收
+  （`Popen` / `os.startfile` / `ShellExecute` 全都是 Python 父进程，必被回收），
+  自启只会制造「起了又死」的假象。请让微信由资源管理器启动。
+
+### Windows 通知必须注册 AUMID（重要）
+
+`CreateToastNotifier('任意名字')` 的 API **永远返回成功**，但 Windows 只给
+**已注册的 AppUserModelID** 投递通知，未注册的直接静默丢弃——表现为「代码说发了，
+但收不到」。新增 `vchatgo/win_toast.py` 自动注册 `DSH.WechatFish`：
+
+1. 注册表 `HKCU\Software\Classes\AppUserModelId\DSH.WechatFish` 写 DisplayName
+2. 开始菜单放带该 AUMID 的快捷方式（用 `IPropertyStore` 写 `System.AppUserModel.ID`，
+   `WScript.Shell` 不支持这一步）
+
+实测对照：未注册时事件日志无任何记录；注册后事件日志出现
+`Toast ... is delivered to DSH.WechatFish on session 1`。
+
+### 修正 0.2.2 里一个错误结论
+
+0.2.2 的说明写着「gate 是限时租约，wake 后 12~16 秒就塌」，**这个结论是错的**。
+重测（纯读采样 90 秒、全程不 wake）：树稳定在 167 节点 / 50 AutomationId，一次没塌；
+历史进程也稳定运行过一天多。那组「12~16 秒塌」的数据是在反复 wake + 反复
+`SetWindowPos` 的异常环境里测出来的，本身被测试手段干扰了。
+正确认知：**树正常运行时稳定，只在冷启动 / 反复搬窗口 / 远程桌面接管 / 进程异常时塌**。
+所以巡检是兜底而非续租，间隔从 5 秒放宽到 10 秒。
+
+### 其他修复
+
+- `wake_uia_gate` 的 vendor 路径少一层 `dirname`，AstrBot 进程内一直报
+  `No module named 'wechatauto'`，gate 从未被唤醒过。
+- `SoundpadChannel._running()` 的 `tasklist` 输出是 GBK，`text=True` 用 utf-8 解码抛
+  `UnicodeDecodeError` → 误判 Soundpad 没在跑、重复拉起。改收 bytes 手动解码。
+- 统一版本号：`metadata.yaml` 与 `status.py` 之前不一致（0.2.2 / 0.1.3），现在都是 0.2.3。
+
 ## 0.2.2 - 2026-12-13
 
-- **UIA gate 租约诊断与修复（2026-12-15）**：微信 4.2.1.11 的 Qt accessibility gate 是限时租约，不是一次性开关。实测 `SPI_SETSCREENREADER=0` 时 wake 后 79 节点仅维持 12~16 秒，而一条消息完整发送流程约 16 秒，正好卡在边界 → 「有时能发有时发不出」。开读屏标志后租约延长到 26~34 秒。
-- 新增 `ensure_screen_reader_flag()`：发送前开系统读屏标志延长租约（Windows 官方辅助功能开关）。
+- 新增 `ensure_screen_reader_flag()`：发送前开系统读屏标志（Windows 官方辅助功能开关）。
 - 新增 `wake_uia_gate()`：按真实控件（session_item_/chat_input_field/session_list）校验，不用 wechatauto 的假判据。
-- 新增 `ensure_bot_wechat()`：机器人微信不在时由 AstrBot 自己拉起，`DETACHED_PROCESS` 启动，父进程退出也不被回收（修复「从对话里起的微信命令一结束就消失」）。
-- `_controls_retry()`：树塌后现场开标志 + wake + 重取，不依赖只看时间的 5 秒缓存。
+- `_controls_retry()`：树塌后现场唤醒 + 重取，不依赖只看时间的 5 秒缓存。
 - 停窗算式全仓统一 `x_virtual + 8`（贴虚拟屏左边缘）：原来推到虚拟桌面外，DWM 停止渲染导致 PostMessage 被 Qt 丢弃。
 
 - 复发修复（8fix169 回归）：uia_native 三处停靠算式又变回 x_virtual-width-24，把机器人窗口停到虚拟桌面之外，DWM 不渲染 → UIA 树只剩空壳、所有发送永久失败。改回 x_virtual+8（虚拟屏内最左）。
