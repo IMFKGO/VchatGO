@@ -3048,6 +3048,9 @@ class SingleWindowSender:
         输入框 Value 里出现 U+FFFC（对象替换符），确认有草稿才回车。
         这里按同一套路实现，并保留原来的消息列表变化校验。
         """
+        # 2026-12-15：ScreenBusy 要在函数作用域可见（下面的 except 子句靠它
+        # 把「全屏导致的放弃」原样冒泡给 adapter，避免被当永久失败丢掉）。
+        from .postmsg_sender import ScreenBusy
         with self._lock:
             self._image_maybe_sent = False   # 每次发送先清标记
             try:
@@ -3081,8 +3084,10 @@ class SingleWindowSender:
                             log.warning("[SINGLE] 锁屏/登录界面，跳过屏外激活发图")
                             return False
                         if self._screen_busy():
-                            log.warning("[SINGLE] 全屏/游戏前台，跳过屏外激活发图")
-                            return False
+                            # 2026-12-15：同 _click_chat_input，全屏放弃必须抛
+                            # ScreenBusy 让 outbox 继续等，不能被下面的 except 吞掉。
+                            log.warning("[SINGLE] 全屏/游戏前台，跳过屏外激活发图（转暂存等待）")
+                            raise ScreenBusy("全屏/游戏前台，屏外激活未执行")
                         if not wait_user_idle(0.4, 2.5):
                             # 2026-12-08 17:25 主人「对」（媒体也该排队而不是丢）：
                             # 这里原来只 warning + return False，adapter 把它
@@ -3092,9 +3097,12 @@ class SingleWindowSender:
                             # 主人实测「明明没全屏游戏，还有一张图进了暂存箱」——
                             # 他只是切窗口/滑鼠标就被判忙。发图只借剪贴板不抢键盘，
                             # 键鼠动一下不该拦；全屏游戏另有 _screen_busy 在管。
-                            from .postmsg_sender import ScreenBusy
                             log.warning("[SINGLE] 主人正在操作键鼠，发图转入暂存队列")
                             raise ScreenBusy("主人在用键鼠")
+                    except ScreenBusy:
+                        # 2026-12-15：ScreenBusy 必须原样冒泡到 adapter，
+                        # 走「全屏中 → 继续等」通路，不能当普通失败重试到丢弃。
+                        raise
                     except Exception as exc:  # noqa: BLE001
                         log.warning("[SINGLE] 发图前空闲/全屏检测失败，跳过屏外激活：%s", exc)
                         return False
@@ -3340,15 +3348,19 @@ class SingleWindowSender:
         这里临时置顶保证点击不被别的窗口吃掉，并保存/还原光标与 Z 序。
         点击前先等主人键鼠空闲 1.2 秒；正在操作就放弃，不抢当前焦点。
         """
-        try:
-            if self._desktop_locked():
-                log.warning("[SINGLE] 锁屏/登录界面，跳过点击激活输入框")
-                return False
-            if self._screen_busy():
-                log.warning("[SINGLE] 全屏/游戏前台，跳过点击激活输入框")
-                return False
-        except Exception:  # noqa: BLE001
-            pass
+        if self._desktop_locked():
+            log.warning("[SINGLE] 锁屏/登录界面，跳过点击激活输入框")
+            return False
+        if self._screen_busy():
+            # 2026-12-15：原来只 warning + return False，adapter 拿到
+            # 「图片发送失败：xxx.jpg」这种不带原因的字符串，判成不可重试，
+            # 3 次后直接 failed 丢弃——主人退出游戏后暂存的消息就没了。
+            # 抛 ScreenBusy 保留原因，走 _deliver_outbox 现成的「全屏中」
+            # 通路，让 outbox 继续等屏幕空闲，而不是当永久失败。
+            # 注意：这里不能包 try/except Exception: pass，会把 ScreenBusy 吞掉。
+            log.warning("[SINGLE] 全屏/游戏前台，跳过点击激活输入框（转暂存等待）")
+            from .postmsg_sender import ScreenBusy
+            raise ScreenBusy("全屏/游戏前台，输入框未激活")
         try:
             from .uia_native import wait_user_idle
             if not wait_user_idle(1.2, 3.0):
