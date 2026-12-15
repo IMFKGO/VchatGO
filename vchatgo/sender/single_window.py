@@ -1030,8 +1030,15 @@ class SingleWindowSender:
                 # 可见或至少露出一部分。旧条件 `l>=0 or l<=xv-w+1` 会漏掉
                 # 左副屏上的窗口（实测 l=-861、xv=-1080 被当成“已在屏外”）。
                 if r > x_virtual:
+                    # 2026-12-15 复发修复（8fix169 回归）：原来挪到
+                    # x_virtual - w - PARK_MARGIN，把窗口停到虚拟桌面之外，
+                    # DWM 停止渲染 → Qt 收不到 PostMessage → UIA 树只剩
+                    # MMUIRenderSubWindow 空壳，session_item_/chat_input_field
+                    # 全读不到，所有发送永久失败（实测 rect=-2198，
+                    # 虚拟屏 left=-1080）。改停虚拟屏内最左（x_virtual+8）：
+                    # 仍被 DWM 渲染，且不占主屏/副屏可见区。
                     self._set_alpha(hw, 1)
-                    self._move(hw, x_virtual - w - PARK_MARGIN, t)
+                    self._move(hw, x_virtual + 8, t)
                     self._set_alpha(hw, 255)
                     moved += 1
                 else:
@@ -1060,7 +1067,9 @@ class SingleWindowSender:
             xv = self._user32.GetSystemMetrics(76)
             # 右边缘越过虚拟屏左边界 = 在任何显示器上可见/部分可见，都要挪走。
             if r > xv:
-                self._move(hwnd, xv - w - PARK_MARGIN, t)
+                # 2026-12-15 复发修复（同 park，8fix169 回归）：不能停到虚拟桌面
+                # 之外，DWM 不渲染会导致 UIA 树空壳、发送永久失败。停虚拟屏内最左。
+                self._move(hwnd, xv + 8, t)
             self._set_alpha(hwnd, 255)
         except Exception:  # noqa: BLE001
             pass
@@ -1189,7 +1198,9 @@ class SingleWindowSender:
                         self._hide_window(hw)
                     else:
                         self._set_alpha(hw, 1)
-                        self._move(hw, xv - (r - l) - PARK_MARGIN, t)
+                        # 2026-12-15 复发修复（同 park/_hide_window）：
+                        # 停虚拟屏内最左，别停出虚拟桌面（DWM 不渲染 → 树空壳）。
+                        self._move(hw, xv + 8, t)
                         self._set_alpha(hw, 255)
         # 窗口还在屏外时就先层化透明：搬到屏内的全过程肉眼不可见（先搬再透明会有
         # 一帧闪现，2026-11-15 主人就是看到那一帧才报的）
@@ -1583,7 +1594,9 @@ class SingleWindowSender:
                         self._user32.ShowWindow(main, 6)
                     else:
                         self._set_alpha(main, 1)
-                        self._move(main, x_virtual - w - PARK_MARGIN, t)
+                        # 2026-12-15 复发修复（同 park/_hide_window）：
+                        # 停虚拟屏内最左，别停出虚拟桌面（DWM 不渲染 → 树空壳）。
+                        self._move(main, x_virtual + 8, t)
                         self._set_alpha(main, 255)
                     log.debug("[SINGLE] 主窗收尾停窗 %s", self._rect(main))
             except Exception:  # noqa: BLE001
