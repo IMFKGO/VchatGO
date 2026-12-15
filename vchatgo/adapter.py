@@ -558,6 +558,14 @@ class VchatGOAdapter(Platform):
     async def run(self):
         self._stopping = False
         _uia_sender_mod._ACTIVE = True
+        # 2026-12-15：机器人微信不在时由 AstrBot 自己拉起。
+        # 必须由 AstrBot（pythonw 常驻）启动——agent 会话派生的进程会随会话
+        # 结束被回收（记忆 2026-11-12「会话回收铁律」），从对话里起的微信
+        # 命令一结束就消失。放后台任务里跑，不阻塞事件循环。
+        try:
+            self._bg_tasks.add(asyncio.create_task(self._ensure_bot_wechat_task()))
+        except Exception:  # noqa: BLE001
+            log.exception("[adapter] 机器人微信自愈任务启动失败")
         self._start_watchdog()
         self._start_media_sweeper()
         self._start_outbox()
@@ -623,6 +631,35 @@ class VchatGOAdapter(Platform):
     async def _stop_wait(self) -> None:
         while not self._stopping:
             await asyncio.sleep(0.2)
+
+    async def _ensure_bot_wechat_task(self) -> None:
+        """确保机器人微信实例在跑；不在就由 AstrBot 拉起并等窗口就绪。
+
+        2026-12-15：机器人微信进程消失后，插件所有发送都失败（UIA 树空 +
+        纯坐标投递被丢弃），而人工重启很容易踩「agent 会话回收」的坑。
+        这里让常驻的 AstrBot 负责拉起，父进程稳定，且启动后自动 wake gate。
+        """
+        try:
+            from .sender.uia_native import ensure_bot_wechat
+            bot_wxid = str(self.cfg.get("bot_wxid") or "")
+            if not bot_wxid:
+                return
+            hwnd = await asyncio.to_thread(
+                ensure_bot_wechat, bot_wxid,
+                str(self.cfg.get("wechat_exe") or ""), 25.0)
+            if not hwnd:
+                log.warning("[adapter] 机器人微信未就绪（可能停在登录窗，需人工点『进入微信』）")
+                return
+            log.info("[adapter] 机器人微信就绪 hwnd=%s，唤醒 UIA gate", hwnd)
+            # gate 是运行时字节，新进程起来必须唤醒一次；wake 后 tree 才物化
+            try:
+                from .sender.uia_native import wake_uia_gate
+                ok = await asyncio.to_thread(wake_uia_gate, hwnd)
+                log.info("[adapter] UIA gate 唤醒结果=%s", ok)
+            except Exception as exc:  # noqa: BLE001
+                log.warning("[adapter] UIA gate 唤醒失败：%s", exc)
+        except Exception:  # noqa: BLE001
+            log.exception("[adapter] 机器人微信自愈任务异常")
 
     def _start_watchdog(self) -> None:
         watch_sec = int(self.cfg.get("offscreen_watch_sec") or 0)

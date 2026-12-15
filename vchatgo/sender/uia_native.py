@@ -660,6 +660,164 @@ def find_bot_wechat_hwnd(bot_wxid: str):
     return 0
 
 
+def ensure_bot_wechat(bot_wxid: str, exe: str = "", wait_sec: float = 25.0) -> int:
+    """机器人微信没在跑时，由 AstrBot 进程自己拉起它，返回新窗口 hwnd（失败 0）。
+
+    为什么必须由 AstrBot 启动（2026-12-15 踩坑后固化）：
+      agent 会话派生的一切进程随会话结束被回收（记忆 2026-11-12「会话回收铁律」）。
+      从对话里用 `&` / Start-Process 起的微信，命令一结束就被带走，
+      表现为「微信莫名消失」——实测今天三次（30816/44704/65900）全部如此。
+      AstrBot 由守护脚本以 pythonw 常驻，它 Popen 出来的子进程不受对话会话影响。
+
+    用 DETACHED_PROCESS + CREATE_NEW_PROCESS_GROUP：微信不继承 AstrBot 的控制台，
+    AstrBot 重启/退出时也不会连带把它杀掉（DETACHED 后无 Job 绑定）。
+
+    注意：微信登录态存在自己的配置里，这里只负责「进程起来」；
+    如果它停在登录窗，需要人工点一下「进入微信」（无法代扫）。
+    """
+    hwnd = find_bot_wechat_hwnd(bot_wxid or "")
+    if hwnd:
+        return hwnd
+
+    exe_path = str(exe or "").strip()
+    if not exe_path:
+        # 从已在跑的微信进程里取 exe 路径；一个都没有就用默认安装位置
+        try:
+            import psutil
+            for p in psutil.process_iter(["name", "exe"]):
+                if (p.info.get("name") or "").lower() == "weixin.exe" and p.info.get("exe"):
+                    exe_path = p.info["exe"]
+                    break
+        except Exception:  # noqa: BLE001
+            pass
+    if not exe_path:
+        for cand in (r"C:\Tencent Chat History\Weixin\Weixin.exe",
+                     r"C:\Program Files\Tencent\Weixin\Weixin.exe",
+                     r"C:\Program Files (x86)\Tencent\WeChat\WeChat.exe"):
+            if os.path.isfile(cand):
+                exe_path = cand
+                break
+    if not exe_path or not os.path.isfile(exe_path):
+        log.warning("[UIA] 找不到微信可执行文件，无法拉起机器人实例")
+        return 0
+
+    DETACHED_PROCESS = 0x00000008
+    CREATE_NEW_PROCESS_GROUP = 0x00000200
+    CREATE_BREAKAWAY_FROM_JOB = 0x01000000
+    try:
+        import subprocess
+        flags = DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        try:
+            proc = subprocess.Popen(
+                [exe_path], cwd=os.path.dirname(exe_path),
+                creationflags=flags | CREATE_BREAKAWAY_FROM_JOB,
+                close_fds=True, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        except OSError:
+            # 不在 Job 里时 BREAKAWAY 会失败，退一级重试
+            proc = subprocess.Popen(
+                [exe_path], cwd=os.path.dirname(exe_path),
+                creationflags=flags,
+                close_fds=True, stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        log.info("[UIA] 已拉起机器人微信 pid=%s（DETACHED，不随 AstrBot 退出）", proc.pid)
+    except Exception as exc:  # noqa: BLE001
+        log.warning("[UIA] 拉起微信失败：%s", exc)
+        return 0
+
+    deadline = time.time() + max(3.0, wait_sec)
+    while time.time() < deadline:
+        time.sleep(1.0)
+        hwnd = find_bot_wechat_hwnd(bot_wxid or "")
+        if hwnd:
+            log.info("[UIA] 机器人微信窗口已就绪 hwnd=%s", hwnd)
+            return hwnd
+    log.warning("[UIA] 微信已启动但 %.0fs 内没等到机器人账号窗口（可能停在登录窗，需人工点进入）",
+                wait_sec)
+    return 0
+
+
+def ensure_screen_reader_flag(enable: bool = True) -> bool:
+    """设/清系统「屏幕阅读器」标志（SPI_SETSCREENREADER），返回当前是否已开启。
+
+    2026-12-15 实测（微信 4.2.1.11，本机）——这是 gate 租约长短的决定因素：
+
+        SPI_SETSCREENREADER=0  → wake 后 79 节点，**12~16 秒**塌回 2 节点
+        SPI_SETSCREENREADER=1  → wake 后 79 节点，**34 秒**才塌
+
+    而一条消息的完整发送流程（点会话行 → 等 ChatSingleWindow → 取输入框 →
+    打字 → 回车 → 校验）实测约 **16 秒**（日志 19:41 那次 send_begin→成功）。
+    16 秒的流程撞 12~16 秒的租约，正好卡在边界上 —— 这就是「有时能发有时
+    发不出」的根因，不是随机故障。
+
+    开标志把租约拉到 34 秒，流程才有余量。代价是全系统应用都可能开始建
+    无障碍树（多一点内存/CPU），所以只在微信发送场景下开，且配置可关。
+
+    注意：这不是「绕过安全限制」，它就是 Windows 官方的辅助功能开关，
+    等价于在「设置 → 辅助功能」里打开屏幕阅读器。
+    """
+    SPI_GETSCREENREADER = 0x0046
+    SPI_SETSCREENREADER = 0x0047
+    SPIF_UPDATEINIFILE = 0x01
+    SPIF_SENDCHANGE = 0x02
+    try:
+        u = ctypes.windll.user32
+        if enable:
+            val = wintypes.BOOL(1)
+            u.SystemParametersInfoW(SPI_SETSCREENREADER, 1, ctypes.byref(val),
+                                    SPIF_UPDATEINIFILE | SPIF_SENDCHANGE)
+        cur = wintypes.BOOL()
+        u.SystemParametersInfoW(SPI_GETSCREENREADER, 0, ctypes.byref(cur), 0)
+        return bool(cur.value)
+    except Exception as exc:  # noqa: BLE001
+        log.debug("[UIA] 设置读屏标志失败：%s", exc)
+        return False
+
+
+def wake_uia_gate(hwnd: int, tries: int = 3) -> bool:
+    """唤醒 Qt accessibility gate，并**按真实控件**校验（不信 wechatauto 的假判据）。
+
+    wechatauto 的 `_mmui_present` 只看根 ClassName 是否以 ``mmui::`` 开头，
+    空树也会报「已物化」。这里要求看到真实会话行/输入框才算成功。
+
+    2026-12-15 实测：4.2.1.11 上 wake 后能读到 79 个节点、16 个 AutomationId
+    （含 session_list / session_item_*），但 8~10 秒后掉回 2 个节点。
+    调用方（发送流程）需要在使用前现唤，不能只靠启动时唤一次。
+    """
+    if not hwnd:
+        return False
+    try:
+        import sys as _sys
+        vendor = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "vendor")
+        if os.path.isdir(vendor) and vendor not in _sys.path:
+            _sys.path.insert(0, vendor)
+        from wechatauto import accessibility
+    except Exception as exc:  # noqa: BLE001
+        log.warning("[UIA] 导入 wechatauto 失败：%s", exc)
+        return False
+
+    for _ in range(max(1, tries)):
+        try:
+            accessibility.wake([hwnd])
+        except Exception as exc:  # noqa: BLE001
+            log.debug("[UIA] gate wake 异常：%s", exc)
+        # 写字节到 provider 生效有延迟，给两拍
+        for _delay in (0.5, 0.6):
+            time.sleep(_delay)
+            try:
+                import uiautomation as auto
+                root = auto.ControlFromHandle(hwnd)
+                if root is None:
+                    continue
+                for c, _d in auto.WalkControl(root, maxDepth=40):
+                    aid = c.AutomationId or ""
+                    if aid.startswith("session_item_") or aid in ("chat_input_field", "session_list"):
+                        return True
+            except Exception:  # noqa: BLE001
+                continue
+    return False
+
+
 def find_other_wechat_hwnd(bot_wxid: str) -> int:
     """除机器人账号之外，另一个微信实例的主窗（就是主人自己那个号）。
 

@@ -879,6 +879,45 @@ class SingleWindowSender:
                 continue
         return inp, msgs
 
+    def _controls_retry(self, hwnd: int, tries: int = 3):
+        """取输入框/消息列表；树被回收（只剩 1~2 个壳）时现场补 wake 再取。
+
+        2026-12-15 完整诊断结论（全部实测，非推断）：
+
+        * 微信 4.2.1.11 的 Qt accessibility gate 是**限时租约**，不是一次性开关：
+            SPI_SETSCREENREADER=0 → wake 后 79 节点，12~16 秒塌回 2 节点
+            SPI_SETSCREENREADER=1 → wake 后 79 节点，34 秒才塌
+        * 一条消息的完整发送流程实测约 16 秒（日志 19:41 send_begin→成功）。
+          16 秒流程撞 12~16 秒租约 = 卡在边界，所以「有时能发有时发不出」。
+        * 窗口在虚拟屏外 vs 屏内不影响租约长短（12s vs 16s 的差别只是看门狗
+          在第 12 秒把窗口搬回去了），位置只影响 PostMessage 能否被 Qt 收到。
+
+        对策：① 首次取控件前开读屏标志，把租约拉到 34 秒；
+              ② 拿不到就现场 wake，不依赖 `_uia_ready` 那个只看时间的 5 秒缓存。
+        """
+        inp, msgs = self._controls(hwnd)
+        if inp is not None and msgs is not None:
+            return inp, msgs
+        # 树已经塌了：先把租约拉长，再唤，再取
+        for _ in range(max(1, tries)):
+            try:
+                from .uia_native import ensure_screen_reader_flag, wake_uia_gate
+                ensure_screen_reader_flag(True)
+                if wake_uia_gate(hwnd, tries=1):
+                    self._d("补 wake 成功（已开读屏标志延长租约）")
+                else:
+                    self._d("补 wake 未取到会话行/输入框")
+            except Exception:  # noqa: BLE001
+                self._d("树空补 wake 失败，继续只读重取")
+            self._uia_ready = False
+            self._uia_ready_at = 0.0
+            inp, msgs = self._controls(hwnd)
+            if inp is not None and msgs is not None:
+                self._d("补 wake 后取到控件 hwnd=%s", hwnd)
+                return inp, msgs
+            time.sleep(0.4)
+        return inp, msgs
+
     # ── 窗口位置 ────────────────────────────────────────────────────────────
     def _rect(self, hwnd: int) -> tuple[int, int, int, int]:
         r = ctypes.wintypes.RECT() if hasattr(ctypes, "wintypes") else None
@@ -2462,7 +2501,7 @@ class SingleWindowSender:
         if not _same_name(self._label(hw), contact):
             log.warning("[SINGLE] 窗口身份不符（%s≠%s），发送中止", self._label(hw), contact)
             return False
-        inp, msgs = self._controls(hw)
+        inp, msgs = self._controls_retry(hw)
         if inp is None:
             log.warning("[SINGLE] %s 窗口里没有输入框", contact)
             return False
@@ -2873,7 +2912,7 @@ class SingleWindowSender:
                 return False
             if not hw or not _same_name(self._label(hw), contact):
                 return False
-            inp, msgs = self._controls(hw)
+            inp, msgs = self._controls_retry(hw)
             if inp is None or msgs is None:
                 log.warning("[SINGLE] 原生表情：%s 没有输入框/消息列表", contact)
                 return False
@@ -2918,7 +2957,7 @@ class SingleWindowSender:
                 return False
             if not hw or not _same_name(self._label(hw), contact):
                 return False
-            inp, msgs = self._controls(hw)
+            inp, msgs = self._controls_retry(hw)
             if inp is None or msgs is None:
                 log.warning("[SINGLE] 原生表情：%s 没有输入框/消息列表", contact)
                 return False
@@ -3196,7 +3235,7 @@ class SingleWindowSender:
             log.warning("[SINGLE] 窗口身份不符（%s≠%s），图片发送中止",
                         self._label(hw), contact)
             return False
-        inp, msgs = self._controls(hw)
+        inp, msgs = self._controls_retry(hw)
         if inp is None:
             log.warning("[SINGLE] %s 窗口里没有输入框", contact)
             return False

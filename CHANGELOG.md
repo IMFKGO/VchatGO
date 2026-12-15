@@ -4,6 +4,13 @@
 
 ## 0.2.2 - 2026-12-13
 
+- **UIA gate 租约诊断与修复（2026-12-15）**：微信 4.2.1.11 的 Qt accessibility gate 是限时租约，不是一次性开关。实测 `SPI_SETSCREENREADER=0` 时 wake 后 79 节点仅维持 12~16 秒，而一条消息完整发送流程约 16 秒，正好卡在边界 → 「有时能发有时发不出」。开读屏标志后租约延长到 26~34 秒。
+- 新增 `ensure_screen_reader_flag()`：发送前开系统读屏标志延长租约（Windows 官方辅助功能开关）。
+- 新增 `wake_uia_gate()`：按真实控件（session_item_/chat_input_field/session_list）校验，不用 wechatauto 的假判据。
+- 新增 `ensure_bot_wechat()`：机器人微信不在时由 AstrBot 自己拉起，`DETACHED_PROCESS` 启动，父进程退出也不被回收（修复「从对话里起的微信命令一结束就消失」）。
+- `_controls_retry()`：树塌后现场开标志 + wake + 重取，不依赖只看时间的 5 秒缓存。
+- 停窗算式全仓统一 `x_virtual + 8`（贴虚拟屏左边缘）：原来推到虚拟桌面外，DWM 停止渲染导致 PostMessage 被 Qt 丢弃。
+
 - 复发修复（8fix169 回归）：uia_native 三处停靠算式又变回 x_virtual-width-24，把机器人窗口停到虚拟桌面之外，DWM 不渲染 → UIA 树只剩空壳、所有发送永久失败。改回 x_virtual+8（虚拟屏内最左）。
 
 - 修复退出全屏后暂存消息被丢弃：发送器内部判全屏时抛 ScreenBusy 而非 return False，原因不丢失，outbox 继续等而不是重试 3 次标 failed。
