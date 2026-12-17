@@ -12,13 +12,18 @@
 
 所以主人一直收不到「系统通知失败」那条，根因就是 AUMID 没注册。
 
-## 注册需要两步（缺一不可）
+## 注册只需要一步（2026-12-17 更正）
 
-1. `HKCU\\Software\\Classes\\AppUserModelId\\<AUMID>` 下写 `DisplayName`
-2. 开始菜单放一个带该 AUMID 的快捷方式（Windows 靠它确认归属）
+原来我以为还需要「开始菜单放一个带 AUMID 的快捷方式」，用 IPropertyStore 写
+`System.AppUserModel.ID`。**实测证明不需要**：
 
-第 2 步的 AUMID 写进 .lnk 的 `System.AppUserModel.ID` 属性，需要用
-IPropertyStore（WScript.Shell 不支持），所以走一段内联 C#。
+    [A] 快捷方式在开始菜单 → 通知 delivered ✅
+    [B] 快捷方式临时移走   → 通知 delivered ✅   ← 关键
+    [C] 还原               → delivered ✅
+
+只写注册表 DisplayName 就够了。所以现在**只注册表，不建快捷方式**——
+那个快捷方式 TargetPath 指向 powershell.exe，放在开始菜单里，主人点一下就
+弹出一个 PowerShell 窗口，纯属副作用。（2026-12-17 主人截图报的就是这个。）
 """
 from __future__ import annotations
 
@@ -62,29 +67,27 @@ def _run_ps(script: str, timeout: float = 40.0) -> tuple[int, str, str]:
         return -1, "", f"{type(exc).__name__}: {exc}"
 
 
-def _lnk_path() -> Path:
-    base = os.environ.get("APPDATA") or str(Path.home())
-    return Path(base) / "Microsoft" / "Windows" / "Start Menu" / "Programs" / f"{DISPLAY_NAME}.lnk"
-
-
 def is_registered() -> bool:
-    """AUMID 是否已注册（注册表 + 快捷方式都在）。"""
+    """AUMID 是否已注册（只看注册表，不需要快捷方式）。"""
     key = rf"HKCU:\Software\Classes\AppUserModelId\{AUMID}"
     rc, out, _ = _run_ps(
         f"if (Test-Path '{key}') {{ Write-Output 'yes' }} else {{ Write-Output 'no' }}",
         timeout=15)
-    return rc == 0 and "yes" in out and _lnk_path().is_file()
+    return rc == 0 and "yes" in out
 
 
 def register(force: bool = False) -> tuple[bool, str]:
-    """注册 AUMID（幂等）。返回 (成功, 说明)。"""
+    """注册 AUMID（幂等）。只写注册表 DisplayName，不建快捷方式。
+
+    2026-12-17 对照实验证明：开始菜单快捷方式**不是送达的必要条件**
+    （移走后通知照样 delivered）。原实现建的那个快捷方式 TargetPath 指向
+    powershell.exe，主人点开始菜单的「微信鱼」会弹出 PowerShell 窗口，
+    是纯粹的副作用，已删除。
+    """
     if not force and is_registered():
         return True, "已注册"
 
-    lnk = _lnk_path()
     key = rf"HKCU:\Software\Classes\AppUserModelId\{AUMID}"
-
-    # 1) 注册表 DisplayName
     s1 = (
         f"$k='{key}';"
         "if (-not (Test-Path $k)) { New-Item -Path $k -Force | Out-Null };"
@@ -92,76 +95,8 @@ def register(force: bool = False) -> tuple[bool, str]:
         "Write-Output 'ok';"
     )
     rc1, out1, err1 = _run_ps(s1, timeout=20)
-    if rc1 != 0:
+    if rc1 != 0 or "ok" not in out1:
         return False, f"写注册表失败 rc={rc1} {err1}"
-
-    # 2) 开始菜单快捷方式（借 powershell.exe 作为宿主，只为了归属校验）
-    host_exe = _ps_exe()
-    s2 = (
-        f"$ws = New-Object -ComObject WScript.Shell;"
-        f"$s = $ws.CreateShortcut('{lnk}');"
-        f"$s.TargetPath = '{host_exe}';"
-        "$s.Arguments = '-NoProfile -WindowStyle Hidden';"
-        f"$s.IconLocation = '{host_exe},0';"
-        f"$s.Description = '{DISPLAY_NAME}';"
-        "$s.Save();"
-        "Write-Output 'ok';"
-    )
-    rc2, out2, err2 = _run_ps(s2, timeout=25)
-    if rc2 != 0 or not lnk.is_file():
-        return False, f"建快捷方式失败 rc={rc2} {err2}"
-
-    # 3) 把 AUMID 写进 .lnk 的 System.AppUserModel.ID（需要 IPropertyStore）
-    s3 = rf"""
-$ErrorActionPreference='Stop'
-$code = @'
-using System;
-using System.Runtime.InteropServices;
-public class LnkAumid {{
-    [DllImport("shell32.dll", CharSet=CharSet.Unicode)]
-    static extern int SHGetPropertyStoreFromParsingName(
-        string pszPath, IntPtr pbc, int flags, ref Guid riid, out IPropertyStore ppv);
-    [ComImport, Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99"),
-     InterfaceType(ComInterfaceType.InterfaceIsIUnknown)]
-    interface IPropertyStore {{
-        int GetCount(out uint c);
-        int GetAt(uint i, out PROPERTYKEY k);
-        int GetValue(ref PROPERTYKEY k, out PROPVARIANT v);
-        int SetValue(ref PROPERTYKEY k, ref PROPVARIANT v);
-        int Commit();
-    }}
-    [StructLayout(LayoutKind.Sequential, Pack=4)]
-    struct PROPERTYKEY {{ public Guid fmtid; public uint pid; }}
-    [StructLayout(LayoutKind.Explicit)]
-    struct PROPVARIANT {{
-        [FieldOffset(0)] public ushort vt;
-        [FieldOffset(8)] public IntPtr pwszVal;
-    }}
-    public static void Set(string path, string aumid) {{
-        Guid iid = new Guid("886D8EEB-8CF2-4446-8D02-CDBA1DBDCF99");
-        IPropertyStore store;
-        int hr = SHGetPropertyStoreFromParsingName(path, IntPtr.Zero, 2, ref iid, out store);
-        if (hr != 0) throw new Exception("SHGetPropertyStore hr=" + hr);
-        PROPERTYKEY key;
-        key.fmtid = new Guid("9F4C2855-9F79-4B39-A8D0-E1D42DE1D5F3");
-        key.pid = 5;
-        PROPVARIANT pv = new PROPVARIANT();
-        pv.vt = 31;
-        pv.pwszVal = Marshal.StringToCoTaskMemUni(aumid);
-        store.SetValue(ref key, ref pv);
-        int c = store.Commit();
-        Marshal.FreeCoTaskMem(pv.pwszVal);
-        if (c != 0) throw new Exception("Commit hr=" + c);
-    }}
-}}
-'@
-Add-Type -TypeDefinition $code -Language CSharp
-[LnkAumid]::Set('{lnk}', '{AUMID}')
-Write-Output 'ok'
-"""
-    rc3, out3, err3 = _run_ps(s3, timeout=45)
-    if rc3 != 0:
-        return False, f"写 AUMID 失败 rc={rc3} {err3}"
     return True, "注册完成"
 
 

@@ -741,40 +741,26 @@ def ensure_bot_wechat(bot_wxid: str, exe: str = "", wait_sec: float = 25.0) -> i
     return 0
 
 
-def ensure_screen_reader_flag(enable: bool = True) -> bool:
-    """设/清系统「屏幕阅读器」标志（SPI_SETSCREENREADER），返回当前是否已开启。
+def screen_reader_flag() -> bool:
+    """只读查询系统「屏幕阅读器」标志，**不修改**。
 
-    2026-12-15 实测（微信 4.2.1.11，本机）——这是 gate 租约长短的决定因素：
+    2026-12-17 更正：这里原来有 `ensure_screen_reader_flag(enable=True)`，
+    会主动打开这个全局标志，理由是「gate 是限时租约，开标志能把租约从
+    12~16 秒拉到 34 秒」。**那个租约理论已被证伪**——重测（纯读采样 90 秒
+    不 wake）树稳定在 167 节点一次没塌；把 gate 写回 0 制造真实塌陷后，
+    不开标志直接 wake 也是第 1 轮就恢复（0.41 秒）。
 
-        SPI_SETSCREENREADER=0  → wake 后 79 节点，**12~16 秒**塌回 2 节点
-        SPI_SETSCREENREADER=1  → wake 后 79 节点，**34 秒**才塌
-
-    而一条消息的完整发送流程（点会话行 → 等 ChatSingleWindow → 取输入框 →
-    打字 → 回车 → 校验）实测约 **16 秒**（日志 19:41 那次 send_begin→成功）。
-    16 秒的流程撞 12~16 秒的租约，正好卡在边界上 —— 这就是「有时能发有时
-    发不出」的根因，不是随机故障。
-
-    开标志把租约拉到 34 秒，流程才有余量。代价是全系统应用都可能开始建
-    无障碍树（多一点内存/CPU），所以只在微信发送场景下开，且配置可关。
-
-    注意：这不是「绕过安全限制」，它就是 Windows 官方的辅助功能开关，
-    等价于在「设置 → 辅助功能」里打开屏幕阅读器。
+    这个标志是全局的，开着会让 PowerShell 禁用 PSReadLine、其他程序也去建
+    无障碍树。所以只保留查询能力（诊断用），绝不主动改它。
     """
     SPI_GETSCREENREADER = 0x0046
-    SPI_SETSCREENREADER = 0x0047
-    SPIF_UPDATEINIFILE = 0x01
-    SPIF_SENDCHANGE = 0x02
     try:
-        u = ctypes.windll.user32
-        if enable:
-            val = wintypes.BOOL(1)
-            u.SystemParametersInfoW(SPI_SETSCREENREADER, 1, ctypes.byref(val),
-                                    SPIF_UPDATEINIFILE | SPIF_SENDCHANGE)
         cur = wintypes.BOOL()
-        u.SystemParametersInfoW(SPI_GETSCREENREADER, 0, ctypes.byref(cur), 0)
+        ctypes.windll.user32.SystemParametersInfoW(
+            SPI_GETSCREENREADER, 0, ctypes.byref(cur), 0)
         return bool(cur.value)
     except Exception as exc:  # noqa: BLE001
-        log.debug("[UIA] 设置读屏标志失败：%s", exc)
+        log.debug("[UIA] 查询读屏标志失败：%s", exc)
         return False
 
 

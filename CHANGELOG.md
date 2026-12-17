@@ -2,6 +2,44 @@
 
 面向使用者的版本变更。内部调试记录、测试编号与部署环境信息不属于本文件范围。
 
+## 0.2.4 - 2026-12-17
+
+### 移除对系统「屏幕阅读器」标志的修改
+
+0.2.3 会在发送和巡检时打开 `SPI_SETSCREENREADER`，理由是「延长 gate 租约」。
+**那个理由不成立**（租约理论已在 0.2.3 证伪），而这个标志是全局的：
+
+- PowerShell 会因此禁用 PSReadLine，启动时弹「检测到你正在使用屏幕阅读器」的警告
+- 其他程序也会开始建无障碍树，多花内存和 CPU
+
+实测（把 gate 写回 0 制造真实塌陷，**不带标志**直接唤醒）：
+第 1 轮就恢复，161 节点 / 51 AutomationId / 5 会话行，**0.51 秒**。
+
+现在只保留 `screen_reader_flag()` 做只读查询（诊断用），**任何路径都不再修改它**。
+如果你之前被这个标志影响过，它会保持关闭状态，PSReadLine 也会恢复正常。
+
+### 移除开始菜单里的「微信鱼」快捷方式
+
+0.2.3 为了给 Toast 通知注册 AUMID，在开始菜单建了一个 `微信鱼.lnk`，
+但它的 TargetPath 指向 `powershell.exe`——点一下就弹出一个 PowerShell 窗口，
+纯属副作用。
+
+对照实验证明快捷方式**不是送达的必要条件**：
+
+| 条件 | 事件日志 |
+|---|---|
+| 快捷方式在开始菜单 | `delivered to DSH.WechatFish` ✅ |
+| 快捷方式移走 | `delivered to DSH.WechatFish` ✅ |
+| 还原 | `delivered to DSH.WechatFish` ✅ |
+
+只写注册表 `DisplayName` 就够了。快捷方式已删除，`win_toast.register()`
+也不再创建它（原来那段 IPropertyStore 内联 C# 一并去掉）。
+
+### 修复
+
+- `tree_healer.ensure_screen_reader_flag()` → 改为 `screen_reader_flag()`（只读）
+- `uia_native` 里的同名函数同样改为只读，避免两份实现行为不一致
+
 ## 0.2.3 - 2026-12-16
 
 ### UIA 树自愈（新增 `vchatgo/sender/tree_healer.py`）
