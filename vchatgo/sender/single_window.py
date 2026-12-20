@@ -152,6 +152,13 @@ class SingleWindowSender:
             self._uia_ready = False
             self._uia_ready_at = 0.0
             self._acct_cache.clear()
+            # 2026-12-20：模块级账号证据缓存也要清（60 秒 TTL）。
+            # 微信换实例后旧 pid 的证据必须立刻失效，否则会认错窗口。
+            try:
+                from .uia_native import invalidate_account_cache
+                invalidate_account_cache()
+            except Exception:  # noqa: BLE001
+                pass
             # 2026-11-27 误发复盘：换实例时必须把会话窗缓存一起清掉。否则
             # 主人号被误认成机器人后，_map 里留下的 ChatSingleWindow 会在
             # 下一轮直接命中，绕过窗口归属校验。
@@ -247,7 +254,13 @@ class SingleWindowSender:
         return int(hpid.value)
 
     def _all_wechat_hwnds(self) -> list[int]:
-        """所有微信实例的顶层窗（不按 pid 过滤），只给"认实例"这一步用。"""
+        """所有微信实例的顶层窗（不按 pid 过滤），只给"认实例"这一步用。
+
+        2026-12-20：每个候选都要过 IsWindow 校验。EnumWindows 在并发/COM
+        状态污染时会吐出已经销毁的句柄（事故现场：返回 14:42 的 5314086，
+        IsWindow=False、GetWindowThreadProcessId 返回 pid=0），这些死句柄
+        被当成候选后 main_hwnd() 必然认不出实例，直接 RuntimeError。
+        """
         pids = self._wechat_pids()
         found: list[int] = []
 
@@ -256,6 +269,9 @@ class SingleWindowSender:
                 return True
             hpid = ctypes.c_ulong()
             self._user32.GetWindowThreadProcessId(hwnd, ctypes.byref(hpid))
+            # pid=0 说明这个句柄已经不属于任何进程（窗口已销毁但句柄值还没被复用）
+            if not hpid.value:
+                return True
             if hpid.value in pids:
                 buf = ctypes.create_unicode_buffer(256)
                 self._user32.GetClassNameW(hwnd, buf, 256)
@@ -265,7 +281,13 @@ class SingleWindowSender:
 
         WNDENUMPROC = ctypes.WINFUNCTYPE(ctypes.c_bool, ctypes.c_void_p, ctypes.c_void_p)
         self._user32.EnumWindows(WNDENUMPROC(_cb), 0)
-        return found
+        # 二次校验：EnumWindows 期间窗口可能刚好被销毁
+        alive = [hw for hw in found if self._user32.IsWindow(hw)]
+        if len(alive) != len(found):
+            self._d("丢弃 %d 个已销毁的窗口句柄（%s）",
+                    len(found) - len(alive),
+                    [hw for hw in found if hw not in alive])
+        return alive
 
     def _pid_owns_account(self, pid: int) -> bool:
         """这个微信进程打开的数据库目录是不是机器人账号的数据目录。
@@ -863,21 +885,30 @@ class SingleWindowSender:
         return buf.value
 
     def _controls(self, hwnd: int):
-        auto = self._uia()
-        root = auto.ControlFromHandle(hwnd)
-        inp = msgs = None
-        if root is None:
-            return None, None
-        for c, _ in auto.WalkControl(root, maxDepth=40):
-            try:
-                aid = c.AutomationId or ""
-                if aid == "chat_input_field":
-                    inp = c
-                elif aid == "chat_message_list":
-                    msgs = c
-            except Exception:  # noqa: BLE001
-                continue
-        return inp, msgs
+        """取输入框/消息列表控件。
+
+        2026-12-20：整个「取 root + 遍历子树」必须在进程级 UIA 锁里完成。
+        uiautomation 是 COM，多线程并发会让 ControlFromHandle 返回的代理对象
+        指向错误窗口（事故：tree_healer 线程和发送线程并发，句柄错乱到
+        main_hwnd 认不出实例，最后消息发到了错的会话）。
+        """
+        from .uia_lock import uia_guard
+        with uia_guard("_controls"):
+            auto = self._uia()
+            root = auto.ControlFromHandle(hwnd)
+            inp = msgs = None
+            if root is None:
+                return None, None
+            for c, _ in auto.WalkControl(root, maxDepth=40):
+                try:
+                    aid = c.AutomationId or ""
+                    if aid == "chat_input_field":
+                        inp = c
+                    elif aid == "chat_message_list":
+                        msgs = c
+                except Exception:  # noqa: BLE001
+                    continue
+            return inp, msgs
 
     def _controls_retry(self, hwnd: int, tries: int = 3):
         """取输入框/消息列表；树塌了（gate 租约到期）就现场自愈再取。

@@ -76,37 +76,43 @@ def _vendor_on_path() -> None:
 
 
 def tree_stats(hwnd: int, max_depth: int = 30) -> dict:
-    """采一次树状态。返回 {nodes, aids, sessions, has_input, healthy, class}。"""
+    """采一次树状态。返回 {nodes, aids, sessions, has_input, healthy, class}。
+
+    2026-12-20：整个 UIA 操作序列必须在进程级锁里做。uiautomation 是 COM，
+    多线程并发会让句柄互相污染（事故详见 uia_lock.py 的 docstring）。
+    """
     out = {"nodes": 0, "aids": 0, "sessions": 0, "has_input": False,
            "healthy": False, "class": ""}
     if not hwnd:
         return out
-    try:
-        auto = _uia()
-        root = auto.ControlFromHandle(hwnd)
-        if root is None:
-            return out
-        out["class"] = root.ClassName or ""
-        nodes = 0
-        aids = 0
-        sessions = 0
-        has_input = False
-        for c, _d in auto.WalkControl(root, maxDepth=max_depth):
-            nodes += 1
-            aid = c.AutomationId or ""
-            if not aid:
-                continue
-            aids += 1
-            if aid.startswith(_SESSION_PREFIX):
-                sessions += 1
-            elif aid in _HEALTHY_AIDS:
-                if aid == "chat_input_field":
-                    has_input = True
-        out.update(nodes=nodes, aids=aids, sessions=sessions,
-                   has_input=has_input,
-                   healthy=bool(sessions or has_input or aids >= 3))
-    except Exception:  # noqa: BLE001 树在塌的瞬间读会抛，当不健康处理
-        pass
+    from .uia_lock import uia_guard
+    with uia_guard("tree_stats"):
+        try:
+            auto = _uia()
+            root = auto.ControlFromHandle(hwnd)
+            if root is None:
+                return out
+            out["class"] = root.ClassName or ""
+            nodes = 0
+            aids = 0
+            sessions = 0
+            has_input = False
+            for c, _d in auto.WalkControl(root, maxDepth=max_depth):
+                nodes += 1
+                aid = c.AutomationId or ""
+                if not aid:
+                    continue
+                aids += 1
+                if aid.startswith(_SESSION_PREFIX):
+                    sessions += 1
+                elif aid in _HEALTHY_AIDS:
+                    if aid == "chat_input_field":
+                        has_input = True
+            out.update(nodes=nodes, aids=aids, sessions=sessions,
+                       has_input=has_input,
+                       healthy=bool(sessions or has_input or aids >= 3))
+        except Exception:  # noqa: BLE001 树在塌的瞬间读会抛，当不健康处理
+            pass
     return out
 
 
@@ -114,27 +120,24 @@ def is_tree_healthy(hwnd: int) -> bool:
     return bool(tree_stats(hwnd).get("healthy"))
 
 
-def ensure_screen_reader_flag(enable: bool = True) -> bool:
-    """设系统「屏幕阅读器」标志，延长 gate 租约（12~16s → 26~34s）。
+def screen_reader_flag() -> bool:
+    """只读查询系统「屏幕阅读器」标志，**不修改**。
 
-    这是 Windows 官方辅助功能开关（等价于设置里打开屏幕阅读器），
-    不是绕过安全限制。实测数据见模块 docstring。
+    2026-12-17：原 `ensure_screen_reader_flag(enable=True)` 会去开这个全局标志，
+    用来「延长 gate 租约」。那个租约理论已被证伪（见模块 docstring），
+    实测不开标志也能正常唤醒（第 1 轮恢复，0.41 秒）。
+
+    这个标志是全局的：开着会让 PowerShell 禁用 PSReadLine、其他程序也去建
+    无障碍树。所以现在只保留查询能力（诊断用），绝不主动改它。
     """
     SPI_GETSCREENREADER = 0x0046
-    SPI_SETSCREENREADER = 0x0047
-    SPIF_UPDATEINIFILE = 0x01
-    SPIF_SENDCHANGE = 0x02
     try:
-        u = ctypes.windll.user32
-        if enable:
-            val = wt.BOOL(1)
-            u.SystemParametersInfoW(SPI_SETSCREENREADER, 1, ctypes.byref(val),
-                                    SPIF_UPDATEINIFILE | SPIF_SENDCHANGE)
         cur = wt.BOOL()
-        u.SystemParametersInfoW(SPI_GETSCREENREADER, 0, ctypes.byref(cur), 0)
+        ctypes.windll.user32.SystemParametersInfoW(
+            SPI_GETSCREENREADER, 0, ctypes.byref(cur), 0)
         return bool(cur.value)
     except Exception as exc:  # noqa: BLE001
-        log.debug("[tree-heal] 设置读屏标志失败：%s", exc)
+        log.debug("[tree-heal] 查询读屏标志失败：%s", exc)
         return False
 
 
@@ -214,7 +217,10 @@ def ensure_tree(hwnd: int, tries: int = 3, verbose: bool = False) -> bool:
     if verbose:
         log.info("[tree-heal] 树不健康（节点=%s aid=%s 会话=%s class=%s），开始自愈",
                  st["nodes"], st["aids"], st["sessions"], st["class"])
-    ensure_screen_reader_flag(True)
+    # 2026-12-17：不再开 SPI_SETSCREENREADER。实测（把 gate 写回 0 制造真实塌陷，
+    # 不带标志直接 wake）第 1 轮就恢复，161 节点/51 aid，0.41 秒。
+    # 那个标志是当初基于「gate 限时租约」的错误理论加的，现在证明纯属多余，
+    # 却在全局影响系统（PowerShell 的 PSReadLine 会被禁用、其他程序也受影响）。
     for i in range(max(1, tries)):
         wake_once(hwnd)
         # gate 写入到 provider 物化有延迟；两拍采样，够快也不浪费
@@ -285,8 +291,7 @@ class TreeHealer:
             ctypes.windll.ole32.CoInitializeEx(None, 0x2)  # COINIT_APARTMENTTHREADED
         except Exception:  # noqa: BLE001
             pass
-        # 启动即开读屏标志，把租约拉长
-        ensure_screen_reader_flag(True)
+        # 2026-12-17：不再在这里开 SPI_SETSCREENREADER（理由见 ensure_tree 内注释）。
         while not self._stop.is_set():
             try:
                 self._tick()

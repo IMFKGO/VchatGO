@@ -536,7 +536,11 @@ def wait_user_idle(idle_sec: float = 1.2, max_wait_sec: float = 4.0,
 
 
 
-def _account_dir_evidence(bot_wxid: str) -> dict[int, int]:
+_ACCT_EVIDENCE_CACHE: dict[str, tuple[float, dict[int, int]]] = {}
+_ACCT_EVIDENCE_TTL = 60.0  # 秒。账号归属不会频繁变，60 秒足够
+
+
+def _account_dir_evidence(bot_wxid: str, use_cache: bool = True) -> dict[int, int]:
     """按 xwechat_files\\{bot_wxid}_* 统计每个 Weixin.exe 的归属证据数。
 
     2026-12-08 主人「你好像搞错窗口了，老是把我的微信窗口调到最前台」：
@@ -547,44 +551,93 @@ def _account_dir_evidence(bot_wxid: str) -> dict[int, int]:
       pid 18456 → wxid_4e58szd9csbp22_e217（主人，入站 sender）
       pid 20324 → wxid_38iqkyacw54u22_5c18（机器人，= my_wxid）
     bot_wxid 是去掉 _5c18 后缀的前缀，前缀匹配即可。
+
+    ## 2026-12-20 性能事故（鱼反应极慢）
+
+    这个函数原来对**每个**微信进程都调一次 `proc.open_files()` 兜底。
+    实测本机 10 个微信进程：
+
+        pid=46516  memory_maps=319  14ms   open_files=174  1108ms
+        pid=48072  memory_maps=332  17ms   open_files=175  1029ms
+        其余 8 个  memory_maps=44~81 3~5ms  open_files=0~8   225~494ms
+
+    合计 **3821 ms/次**。而它在发送、撤回、停靠等路径上被反复调用，
+    主线程直接被占死 → 事件循环 lag 21 秒、CPU 96%、鱼发一条要等好几秒。
+
+    修法：
+      1. `open_files()` 是「老版本微信兼容」兜底，现代微信 4.x 一律走
+         memory_maps。只有当**所有**进程的 memory_maps 都零命中（真的没证据）
+         时，才退到 open_files，且只对「内存映射里完全看不到 xwechat_files 的
+         进程」试——避免对明确无关的子进程做昂贵的句柄枚举。
+      2. 加 60 秒 TTL 缓存。账号归属不会频繁变化，发送流程里多次调用直接复用。
     """
     evidence: dict[int, int] = {}
-    if not str(bot_wxid or "").strip():
+    key = str(bot_wxid or "").strip()
+    if not key:
         return evidence
-    needle = f"xwechat_files{os.sep}{bot_wxid}".casefold()
-    alt = f"xwechat_files/{bot_wxid}".casefold()
+
+    now = time.time()
+    if use_cache:
+        hit = _ACCT_EVIDENCE_CACHE.get(key)
+        if hit and now - hit[0] < _ACCT_EVIDENCE_TTL:
+            return dict(hit[1])
+
+    needle = f"xwechat_files{os.sep}{key}".casefold()
+    alt = f"xwechat_files/{key}".casefold()
     try:
         import psutil
     except ImportError:
         return evidence
+
+    procs = []
     try:
         for proc in psutil.process_iter(["pid", "name"]):
-            if (proc.info.get("name") or "").casefold() not in ("weixin.exe", "wechat.exe"):
-                continue
-            pid = int(proc.info["pid"] or 0)
-            n = 0
-            # 主判据：内存映射（微信 4.x）
-            try:
-                for m in proc.memory_maps():
-                    path = str(m.path or "").casefold()
-                    if needle in path or alt in path:
-                        n += 1
-            except Exception:  # noqa: BLE001
-                pass
-            # 兼容判据：老版本微信仍可能只暴露打开句柄
-            if not n:
-                try:
-                    for f in proc.open_files():
-                        path = str(f.path or "").casefold()
-                        if needle in path or alt in path:
-                            n += 1
-                except Exception:  # noqa: BLE001
-                    pass
-            if n:
-                evidence[pid] = n
+            if (proc.info.get("name") or "").casefold() in ("weixin.exe", "wechat.exe"):
+                procs.append((int(proc.info["pid"] or 0), proc))
     except Exception:  # noqa: BLE001
         return {}
+
+    # 第一轮：只走 memory_maps（快，14~17ms/进程）
+    no_mmap: list[tuple[int, object]] = []
+    for pid, proc in procs:
+        n = 0
+        saw_any_map = False
+        try:
+            for m in proc.memory_maps():
+                saw_any_map = True
+                path = str(m.path or "").casefold()
+                if needle in path or alt in path:
+                    n += 1
+        except Exception:  # noqa: BLE001
+            pass
+        if n:
+            evidence[pid] = n
+        elif not saw_any_map:
+            # 连内存映射都读不到（权限/已退出），才值得试 open_files
+            no_mmap.append((pid, proc))
+
+    # 第二轮：只有第一轮完全没拿到任何证据时，才对读不到内存映射的进程兜底
+    if not evidence:
+        for pid, proc in no_mmap:
+            try:
+                n = 0
+                for f in proc.open_files():
+                    path = str(f.path or "").casefold()
+                    if needle in path or alt in path:
+                        n += 1
+                if n:
+                    evidence[pid] = n
+            except Exception:  # noqa: BLE001
+                pass
+
+    if use_cache:
+        _ACCT_EVIDENCE_CACHE[key] = (now, dict(evidence))
     return evidence
+
+
+def invalidate_account_cache() -> None:
+    """清账号证据缓存（微信重启/换实例后调用）。"""
+    _ACCT_EVIDENCE_CACHE.clear()
 
 
 def _bot_pid_from_open_files(bot_wxid: str) -> int:
@@ -741,40 +794,26 @@ def ensure_bot_wechat(bot_wxid: str, exe: str = "", wait_sec: float = 25.0) -> i
     return 0
 
 
-def ensure_screen_reader_flag(enable: bool = True) -> bool:
-    """设/清系统「屏幕阅读器」标志（SPI_SETSCREENREADER），返回当前是否已开启。
+def screen_reader_flag() -> bool:
+    """只读查询系统「屏幕阅读器」标志，**不修改**。
 
-    2026-12-15 实测（微信 4.2.1.11，本机）——这是 gate 租约长短的决定因素：
+    2026-12-17 更正：这里原来有 `ensure_screen_reader_flag(enable=True)`，
+    会主动打开这个全局标志，理由是「gate 是限时租约，开标志能把租约从
+    12~16 秒拉到 34 秒」。**那个租约理论已被证伪**——重测（纯读采样 90 秒
+    不 wake）树稳定在 167 节点一次没塌；把 gate 写回 0 制造真实塌陷后，
+    不开标志直接 wake 也是第 1 轮就恢复（0.41 秒）。
 
-        SPI_SETSCREENREADER=0  → wake 后 79 节点，**12~16 秒**塌回 2 节点
-        SPI_SETSCREENREADER=1  → wake 后 79 节点，**34 秒**才塌
-
-    而一条消息的完整发送流程（点会话行 → 等 ChatSingleWindow → 取输入框 →
-    打字 → 回车 → 校验）实测约 **16 秒**（日志 19:41 那次 send_begin→成功）。
-    16 秒的流程撞 12~16 秒的租约，正好卡在边界上 —— 这就是「有时能发有时
-    发不出」的根因，不是随机故障。
-
-    开标志把租约拉到 34 秒，流程才有余量。代价是全系统应用都可能开始建
-    无障碍树（多一点内存/CPU），所以只在微信发送场景下开，且配置可关。
-
-    注意：这不是「绕过安全限制」，它就是 Windows 官方的辅助功能开关，
-    等价于在「设置 → 辅助功能」里打开屏幕阅读器。
+    这个标志是全局的，开着会让 PowerShell 禁用 PSReadLine、其他程序也去建
+    无障碍树。所以只保留查询能力（诊断用），绝不主动改它。
     """
     SPI_GETSCREENREADER = 0x0046
-    SPI_SETSCREENREADER = 0x0047
-    SPIF_UPDATEINIFILE = 0x01
-    SPIF_SENDCHANGE = 0x02
     try:
-        u = ctypes.windll.user32
-        if enable:
-            val = wintypes.BOOL(1)
-            u.SystemParametersInfoW(SPI_SETSCREENREADER, 1, ctypes.byref(val),
-                                    SPIF_UPDATEINIFILE | SPIF_SENDCHANGE)
         cur = wintypes.BOOL()
-        u.SystemParametersInfoW(SPI_GETSCREENREADER, 0, ctypes.byref(cur), 0)
+        ctypes.windll.user32.SystemParametersInfoW(
+            SPI_GETSCREENREADER, 0, ctypes.byref(cur), 0)
         return bool(cur.value)
     except Exception as exc:  # noqa: BLE001
-        log.debug("[UIA] 设置读屏标志失败：%s", exc)
+        log.debug("[UIA] 查询读屏标志失败：%s", exc)
         return False
 
 

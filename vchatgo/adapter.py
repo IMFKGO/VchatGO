@@ -674,6 +674,19 @@ class VchatGOAdapter(Platform):
         if notify_on:
             self._bg_tasks.add(asyncio.create_task(self._offline_watch_loop()))
             log.info("[tree-heal] 掉线通知已启用（QQ → 主人）")
+            # 2026-12-20：把通知通道注入通用失败上报模块。
+            # 解析失败、SQLite 卡死、UIA 错乱这类「有日志但没人看」的故障，
+            # 现在会主动私信主人，而不是躺在日志文件里等人翻。
+            try:
+                from .failure_report import bind_notifier
+
+                async def _failure_notify(title: str, body: str) -> None:
+                    await self._notify_offline(body)
+
+                bind_notifier(_failure_notify)
+                log.info("[failure-report] 失败主动上报已启用")
+            except Exception:  # noqa: BLE001
+                log.exception("[failure-report] 注入通知通道失败")
 
     async def _offline_watch_loop(self) -> None:
         """机器人微信掉线/恢复时通过 QQ 告知主人。
@@ -2280,11 +2293,15 @@ class VchatGOAdapter(Platform):
         "流汗黄豆": "😅", "黄豆流汗": "😅", "笑哭": "😂", "破涕为笑": "😂",
         "捂脸哭": "🤦", "双手合十": "🙏", "便便": "💩",
         "滑稽": "😏", "阴险": "😏",
-        # 2026-11-29 主人二次验收：微信炸弹必须是表情面板里的原生炸弹
-        # （黑弹体+橙色爆炸星、带掉落爆炸动效），不是 Unicode 💣。
-        # 这里只存哨兵，真正发送走 send_native_emoji（点面板），
-        # 绝不退回 send_text，否则就是“同一款”验收失败。
-        "炸弹": _NATIVE_BOMB, "炸弹爆炸": _NATIVE_BOMB,
+        # 2026-12-20 主人明确：炸弹走文本通道，不再点表情面板。
+        # 原因：微信 4.2.1 起点表情面板全线失效（面板能开但点不中，
+        # 输入框 Value 恒空），而老路径还卡 wait_user_idle，主人正在用
+        # 键鼠就报「炸弹没发成，你正操作键鼠」——截图里那条就是这个。
+        # 现在 [炸弹] 原样透传给微信，微信自己识别并转成原生炸弹表情，
+        # 走 send_text（无焦点、不抢键鼠、不碰坐标）。
+        # 注意：必须从别名表里移除哨兵映射，否则 _emoji_tokens 会把它
+        # 转成 _NATIVE_BOMB，重新落回面板路径。
+        "炸弹爆炸": "[炸弹]",
     }
 
     @classmethod
@@ -2310,12 +2327,12 @@ class VchatGOAdapter(Platform):
             if name in cls._EMOJI_ALIASES:
                 tokens.append(cls._EMOJI_ALIASES[name])
                 continue
+            # 2026-12-20：💣 也统一走文本通道。微信收到 [炸弹] 会自己转成
+            # 原生炸弹表情，不再点面板、不卡键鼠。
             if name == "💣":
-                tokens.append(cls._NATIVE_BOMB)
+                tokens.append("[炸弹]")
                 continue
             # Unicode emoji / 符号：😅、🌹、🙏、❤️ 等（无中文、无字母数字）。
-            # 炸弹不能按 Unicode 发：微信表情面板的原生炸弹是另一套资源，
-            # 只有点面板才带掉落爆炸动效；💣 也转成原生哨兵。
             if len(s) <= 4 and not re.search(r"[\w\u4e00-\u9fff]", s):
                 tokens.append(s)
                 continue
@@ -2364,15 +2381,13 @@ class VchatGOAdapter(Platform):
         target = await self._send_target(contact)
         if not self._require_sender_for_tool():
             return False, "发送器未就绪"
-        from .sender.uia_native import wait_not_fullscreen, wait_user_idle
-        if not await asyncio.to_thread(
-            wait_not_fullscreen, 20.0,
-            game_classes=self.cfg.get("fullscreen_game_classes"),
-            game_processes=self.cfg.get("fullscreen_game_processes"),
-        ):
-            return False, "屏幕全屏中，表情暂缓"
-        if not await asyncio.to_thread(wait_user_idle, 1.2, 4.0):
-            return False, "主人正在操作键鼠，表情暂缓"
+        # 2026-12-20：去掉表情专属的「全屏/键鼠空闲」闸门。
+        # 表情现在全部走文本通道（send_text / PostMessage，无焦点、不抢键鼠），
+        # 和普通文本发送行为一致。留着这两道闸门只会：
+        #   1) 主人正在用键鼠时误报「表情暂缓」（截图 17:08 那条）
+        #   2) 和文本路径行为不一致（文本从不检查键鼠）
+        # token 仍是哨兵时（保留的面板兜底）才需要，但那条路径已不会被
+        # 任何输入触发，所以这里统一去掉。
         sender = self._ensure_sender()
         if tokens == [self._NATIVE_BOMB]:
             # 原生炸弹：只能点微信表情面板插入，不能走 send_text。

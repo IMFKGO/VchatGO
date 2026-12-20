@@ -1,0 +1,24 @@
+# 统一行尾：仓库内存 LF，检出到工作区时按平台转换。
+# 2026-12-20：之前没有这个文件，core.autocrlf=true 下本地是 CRLF，
+# 用 GitHub API 直推（原样上传工作区内容）时会把 CRLF 存进仓库，
+# 于是同一个版本产生两个内容"相同"但 SHA 不同的 commit（cb834da / 370c714），
+# 后续 push 全部报 non-fast-forward，合并/rebase 也因全文件行尾差异而冲突。
+* text=auto eol=lf
+
+# 二进制文件不做行尾转换
+*.png binary
+*.jpg binary
+*.jpeg binary
+*.gif binary
+*.ico binary
+*.mp3 binary
+*.wav binary
+*.mp4 binary
+*.db binary
+*.sqlite3 binary
+*.mmdb binary
+*.dat binary
+*.zip binary
+*.exe binary
+*.dll binary
+*.pyd binary
