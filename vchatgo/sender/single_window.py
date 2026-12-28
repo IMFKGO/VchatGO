@@ -2612,6 +2612,7 @@ class SingleWindowSender:
             time.sleep(0.25)
         try:
             for t in kids:
+                self._text_maybe_sent = True
                 self._user32.PostMessageW(t, 0x0100, VK_RETURN, 0x001C0001)
                 time.sleep(0.05)
                 self._user32.PostMessageW(t, 0x0101, VK_RETURN, 0xC0000001)
@@ -3111,8 +3112,17 @@ class SingleWindowSender:
         except Exception:  # noqa: BLE001
             log.debug("[SINGLE] 媒体发送前定位会话窗口失败（继续尝试直连）：%s", contact)
 
+    def send_checked_text(self, *args, passive=False):
+        """把回车后未确认与发送前失败分开，避免上层换通道重发。"""
+        with self._lock:
+            self._text_maybe_sent = False
+            result = self.send_text(*args, passive=passive)
+            return None if result is False and self._text_maybe_sent else result
+
     def send_queued(self, kind: str, *args):
         """只有队列需要区分明确失败与回车后未确认。标记必须在同一把 RLock 内读取。"""
+        if kind == "text":
+            return self.send_checked_text(*args)
         send = getattr(self, "send_" + kind)
         if kind not in ("image", "file"):
             return send(*args)

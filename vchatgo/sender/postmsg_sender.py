@@ -179,7 +179,12 @@ class PostMsgSender:
             log.info("[POSTMSG→FAST] 单窗路径近期失败，直接走纯坐标 → %s", contact)
         if self.media_sender is not None and not skip_single:
             try:
-                ok = self.media_sender.send_text(contact, text, can_send, passive=True)
+                if queued and callable(getattr(type(self.media_sender), "send_checked_text", None)):
+                    ok = self.media_sender.send_checked_text(contact, text, can_send, passive=True)
+                else:
+                    ok = self.media_sender.send_text(contact, text, can_send, passive=True)
+                if queued and ok is None:
+                    return None
                 log.info("[POSTMSG→SINGLE] 文本 → %s（会话行校验，无焦点）：%s",
                          contact, "ok" if ok else "FAIL")
                 if ok:
@@ -189,7 +194,11 @@ class PostMsgSender:
                 self._uia_until = _time.time() + 600.0
                 log.warning("[POSTMSG→FALLBACK] 单窗发送失败（UIA 树可能为空），"
                             "降级到纯坐标 PostMessage（后续 10 分钟直达）→ %s", contact)
+            except ScreenBusy:
+                raise
             except Exception as exc:  # noqa: BLE001
+                if queued:
+                    raise  # 未知是否已按回车，不能换通道重投
                 log.exception("[POSTMSG→SINGLE] 文本发送异常")
                 log.warning("[POSTMSG→SINGLE] 异常类型=%s：%s", type(exc).__name__, exc)
                 if not getattr(self, "text_uia_fallback", True):
@@ -197,7 +206,12 @@ class PostMsgSender:
                 self._uia_until = _time.time() + 600.0
                 log.warning("[POSTMSG→FALLBACK] 单窗异常，降级到纯坐标 PostMessage → %s",
                             contact)
-        self._wcdb_stamp_before = _wcdb_wal_stamp(
+        if queued and hasattr(self, "screen_classes"):
+            from .uia_native import wait_not_fullscreen
+            if not wait_not_fullscreen(0.0, game_classes=self.screen_classes,
+                                       game_processes=self.screen_processes):
+                raise ScreenBusy("文本回退前检测到全屏")
+        stamp_before = _wcdb_wal_stamp(
             self._wcdb_root, self._wcdb_account)
         for attempt in (1, 2):
             submitted = False
@@ -216,7 +230,7 @@ class PostMsgSender:
                 self._key(VK_RETURN, 0x1C)
                 # 2026-12-08 10:30：投递 ≠ 送达。回读微信消息库 WAL，
                 # 没写库就明确失败，不再让上层把没说过的话记成 self 历史。
-                before = self._wcdb_stamp_before
+                before = stamp_before
                 time.sleep(0.9)
                 after = _wcdb_wal_stamp(self._wcdb_root, self._wcdb_account)
                 if queued and before and not after:

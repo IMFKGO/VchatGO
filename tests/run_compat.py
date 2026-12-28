@@ -228,6 +228,57 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue((await self.a.deferred_confirm("all"))[0])
         self.assertTrue(all(i["approved"] for i in self.a._outbox_store.load()))
 
+    async def test_task_image_failure_blocks_caption(self):
+        self.a._screen_state = lambda: {"busy": False}
+        self.bot.send_image.return_value = False
+        r = await self.a.send_media("test", self.media("fail.png"), "caption")
+        self.bot.send_text.assert_not_called()
+        self.assertFalse(r["ok"])
+
+    async def test_task_unconfirmed_enter(self):
+        self.a._screen_state = lambda: {"busy": False}
+        self.bot.send_image.return_value = None
+        r = await self.a.send_media("test", self.media("fail.png"), "caption")
+        self.assertTrue(r.get("unknown"))
+        self.bot.send_text.assert_not_called()
+
+    async def test_task_partial_reports_sent(self):
+        self.a._screen_state = lambda: {"busy": False}
+        self.bot.send_text.side_effect = TimeoutError()
+        r = await self.a.send_media("test", self.media("ok.png"), "caption")
+        self.assertTrue(r.get("unknown"))
+        self.assertEqual(r["sent"], ["image"])
+
+    async def test_unknown_task_not_reported_queued(self):
+        await self.a.send_media("test", text="same")
+        self.a._outbox_items[0].update(status="unknown", inflight_part="text")
+        r = await self.a.send_media("test", text="same")
+        self.assertFalse(r.get("ok"))
+        self.assertTrue(r.get("unknown"))
+        self.assertEqual(len(self.a._outbox_items), 1)
+
+
+    async def test_outbox_statistics_follow_confirmed_parts(self):
+        item = await self.queue("hello", [self.media("pic.png")], [self.media("doc.txt")])
+        self.bot.send_file.side_effect = [False, True]
+        self.assertFalse((await self.a._deliver_outbox(item))[0])
+        self.assertEqual(self.a.bus.note_out.call_count, 2)
+        item, = self.a._outbox_store.load()
+        self.assertTrue((await self.a._deliver_outbox(item))[0])
+        self.assertTrue((await self.a._deliver_outbox(item))[0])
+        calls = [c.args for c in self.a.bus.note_out.call_args_list]
+        self.assertEqual(calls[:2], [("test", "hello"), ("test", "[图片]")])
+        self.assertEqual(len(calls), 3)
+        self.assertTrue(calls[2][1].startswith("[文件]"))
+
+    async def test_statistics_error_cannot_trigger_resend(self):
+        item = await self.queue("hello")
+        self.a.bus.note_out.side_effect = RuntimeError("statistics unavailable")
+        self.assertTrue((await self.a._deliver_outbox(item))[0])
+        self.a.bus.note_out.assert_called_once_with("test", "hello")
+        self.assertTrue((await self.a._deliver_outbox(item))[0])
+        self.bot.send_text.assert_called_once()
+
     async def test_partial_retry_after_reload(self):
         item = await self.queue("text", [self.media("pic.png")], [self.media("doc.txt")])
         self.bot.send_file.side_effect = [False, True]
@@ -769,6 +820,59 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
             await self.a._deliver_outbox(item)
         self.assertEqual(item["status"], "unknown")
         inner.send_file.assert_called_once()
+
+    async def test_text_enter_never_triggers_second_backend(self):
+        outer = object.__new__(postmsg.PostMsgSender)
+        inner = object.__new__(window.SingleWindowSender)
+        outer.media_sender = inner
+        outer._uia_until = 0
+        outer._wcdb_root = outer._wcdb_account = "offline"
+        outer._hwnd = Mock(side_effect=AssertionError("unexpected fallback"))
+        inner._lock = threading.RLock()
+        def ambiguous(*args, **kwargs):
+            inner._text_maybe_sent = True
+            return False
+        inner.send_text = Mock(side_effect=ambiguous)
+        with patch.object(postmsg, "_wcdb_wal_stamp", return_value=1):
+            self.assertIsNone(outer.send_queued("text", "test", "hello", None))
+        inner.send_text.assert_called_once()
+        outer._hwnd.assert_not_called()
+
+    async def test_busy_text_does_not_fall_back(self):
+        outer = object.__new__(postmsg.PostMsgSender)
+        outer.media_sender = Mock()
+        outer.media_sender.send_text.side_effect = ScreenBusy("busy")
+        outer._uia_until = 0
+        outer._wcdb_root = outer._wcdb_account = "offline"
+        outer._hwnd = Mock(side_effect=AssertionError("unexpected fallback"))
+        with self.assertRaises(ScreenBusy), patch.object(postmsg, "_wcdb_wal_stamp", return_value=1):
+            outer.send_queued("text", "test", "hello", None)
+        outer._hwnd.assert_not_called()
+
+    async def test_run_and_terminate_share_shutdown(self):
+        a = self.a
+        a._watch_task = a._media_task = a._outbox_task = None
+        a._drop_voice_runtime = Mock()
+        a.source = NS(stop=AsyncMock())
+        started, release = asyncio.Event(), asyncio.Event()
+
+        async def stop():
+            started.set()
+            await release.wait()
+
+        a.bus.stop = AsyncMock(side_effect=stop)
+        task = a._status_task = asyncio.create_task(asyncio.Event().wait())
+        first = asyncio.create_task(a.terminate())
+        await asyncio.wait_for(started.wait(), 2)
+        second = asyncio.create_task(a._shutdown())
+        await asyncio.sleep(0)
+        release.set()
+        await asyncio.wait_for(asyncio.gather(first, second), 2)
+        await a.terminate()
+        a.bus.stop.assert_awaited_once()
+        a.source.stop.assert_awaited_once()
+        self.assertTrue(task.cancelled())
+        self.assertIsNone(a._status_task)
 
     async def test_shutdown_drains_in_progress_save(self):
         item = await self.queue("one")

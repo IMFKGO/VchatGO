@@ -352,6 +352,7 @@ class VchatGOAdapter(Platform):
         self._inbound_seen_max = 2048
         self._inbound_dup_count = 0
         self._status_task: asyncio.Task | None = None
+        self._shutdown_task: asyncio.Task | None = None
         self._watch_task: asyncio.Task | None = None
         self._media_task: asyncio.Task | None = None
         # 2026-12-02：全屏暂存队列。媒体路径复制到插件数据目录，进程重启仍可续发。
@@ -559,6 +560,9 @@ class VchatGOAdapter(Platform):
 
     # ── 生命周期 ────────────────────────────────────────────────────────────
     async def run(self):
+        if self._shutdown_task is not None:
+            await asyncio.shield(self._shutdown_task)
+            self._shutdown_task = None
         self._stopping = False
         _uia_sender_mod._ACTIVE = True
         # 2026-12-16：**已删除**「由 AstrBot 自己拉起微信」的后台任务。
@@ -1321,7 +1325,8 @@ class VchatGOAdapter(Platform):
                 await self._outbox_set(item, status="sending", inflight_part=part.key)
                 try:
                     ok = await asyncio.to_thread(outbox.submit, sender, part.kind, *args)
-                    if part.kind == "voice" and ok == "voice_too_long":
+                    as_file = part.kind == "voice" and ok == "voice_too_long"
+                    if as_file:
                         ok = await asyncio.to_thread(outbox.submit, sender, "file", target, part.value)
                     if ok is not True and ok is not False:
                         raise RuntimeError("发送器没有返回明确结果")
@@ -1338,6 +1343,19 @@ class VchatGOAdapter(Platform):
                     await self._outbox_set(item, inflight_part="")
                     return False, f"{part.key} 发送失败"
                 await self._outbox_mark_part(item, part.key)
+                # 与直发一致，每个确认成功的段计一次。统计故障不得触发重发。
+                try:
+                    contact = str(item.get("contact") or target)
+                    preview = part.value
+                    if part.kind == "image":
+                        preview = "[图片]"
+                    elif part.kind == "file" or (part.kind == "voice" and as_file):
+                        preview = f"[文件] {Path(part.value).name}"
+                    elif part.kind == "voice":
+                        preview = "[语音]"
+                    self.bus.note_out(contact, preview)
+                except Exception:
+                    log.exception("[outbox] 记录补发统计失败")
                 obs.event("outbox", "part_submitted", trace=tid,
                           outbox_id=item.get("id"), part=part.key)
 
@@ -1483,7 +1501,14 @@ class VchatGOAdapter(Platform):
                 log.exception("[adapter] 主人窗口兜底异常")
 
     async def _shutdown(self) -> None:
-        self._stopping = True
+        # terminate() 与 run() 退出可能重叠。首次调用在让出事件循环前登记清理任务。
+        task = getattr(self, "_shutdown_task", None)
+        if task is None:
+            self._stopping = True
+            task = self._shutdown_task = asyncio.create_task(self._shutdown_once())
+        await asyncio.shield(task)
+
+    async def _shutdown_once(self) -> None:
         _uia_sender_mod._ACTIVE = False
         # 2026-12-15：停树自愈巡检（daemon 线程，但仍要干净收尾）
         try:
@@ -1510,13 +1535,17 @@ class VchatGOAdapter(Platform):
                 await self.source.stop()
         except Exception:  # noqa: BLE001
             log.exception("[adapter] 源停止异常")
-        if self._status_task:
-            await self.bus.stop()
-            self._status_task.cancel()
-            self._status_task = None
         global _CURRENT_ADAPTER
-        if _CURRENT_ADAPTER is self:
-            _CURRENT_ADAPTER = None
+        status_task, self._status_task = self._status_task, None
+        try:
+            if status_task is not None:
+                await self.bus.stop()
+        finally:
+            if _CURRENT_ADAPTER is self:
+                _CURRENT_ADAPTER = None
+            if status_task is not None:
+                status_task.cancel()
+                await asyncio.gather(status_task, return_exceptions=True)
 
     async def terminate(self):
         await self._shutdown()
@@ -1779,6 +1808,9 @@ class VchatGOAdapter(Platform):
                 }
                 try:
                     record = await self._enqueue_outbox(record, reason)
+                    if record.get("status") in ("unknown", "failed"):
+                        return {"ok": False, "unknown": True, "id": record["id"],
+                                "target": target, "error": "已有异常队列记录，请先核对"}
                 except OSError as exc:
                     return {"ok": False, "error": str(exc), "sent": []}
                 log.info("[adapter] 定时消息 → %s：%s，已暂存 %s", target, reason,
@@ -1838,6 +1870,9 @@ class VchatGOAdapter(Platform):
             }
             try:
                 record = await self._enqueue_outbox(record, reason)
+                if record.get("status") in ("unknown", "failed"):
+                    return {"ok": False, "unknown": True, "id": record["id"],
+                            "target": target, "error": "已有异常队列记录，请先核对"}
             except OSError as exc:
                 return {"ok": False, "error": str(exc), "sent": list(sent)}
             log.info("[adapter] 定时消息撞全屏，已暂存 %s → %s", record.get("id"), target)
@@ -1846,34 +1881,43 @@ class VchatGOAdapter(Platform):
                     "sent": list(sent), "error": "",
                     "reason": reason}
 
+        def uncertain(kind):
+            return {"ok": False, "unknown": True, "target": target, "sent": list(sent),
+                    "error": f"{kind}发送结果待核对，禁止自动重投"}
+
         if path:
             try:
-                ok = await asyncio.to_thread(sender.send_image, target, path)
+                ok = await asyncio.to_thread(outbox.submit, sender, "image", target, path)
             except ScreenBusy as exc:
                 return await _defer_fallback(str(exc), True, True)
             except Exception as e:  # noqa: BLE001
                 self.bus.update(last_error=f"定时图片异常：{e}")
                 log.exception("[adapter] 定时图片发送异常")
-                ok = False
-                errors.append(str(e))
+                return uncertain("图片")
+            if ok is not True and ok is not False:
+                return uncertain("图片")
             if ok:
                 sent.append("image")
                 self.bus.note_out(contact, "[图片]")
             else:
                 errors.append("send_image 返回 False")
+                return {"ok": False, "target": target, "sent": [], "error": errors[0]}
             log.info("[adapter] 定时图片 → %s：%s（%s）", target,
                      "ok" if ok else "FAIL", path)
         body = str(text or "").strip()
         if body:
             try:
-                ok_t = await asyncio.to_thread(sender.send_text, target, body, None)
+                ok_t = await asyncio.to_thread(outbox.submit, sender, "text", target, body, None)
             except ScreenBusy as exc:
-                return await _defer_fallback(str(exc), False, True)
+                result = await _defer_fallback(str(exc), False, True)
+                result.setdefault("sent", list(sent))
+                return result
             except Exception as e:  # noqa: BLE001
                 self.bus.update(last_error=f"定时文本异常：{e}")
                 log.exception("[adapter] 定时文本发送异常")
-                ok_t = False
-                errors.append(str(e))
+                return uncertain("文字")
+            if ok_t is not True and ok_t is not False:
+                return uncertain("文字")
             if ok_t:
                 sent.append("text")
                 self.bus.note_out(contact, body)

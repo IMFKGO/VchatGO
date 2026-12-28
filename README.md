@@ -4,7 +4,7 @@
   <img src="logo.png" width="200" alt="VchatGO 图标：DeepSeek 鲸鱼与微信气泡">
 </p>
 
-<p align="center"><strong>让 AI 用你的微信聊天，不打游戏、不抢鼠标</strong></p>
+<p align="center"><strong>把 Windows 微信接入 AstrBot，忙碌时暂存，空闲后续发</strong></p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/platform-Windows-0078D4" alt="platform Windows">
@@ -12,9 +12,9 @@
   <img src="https://img.shields.io/badge/license-AGPL--3.0-blue" alt="license AGPL-3.0">
 </p>
 
-你的微信交给 AI 来聊，而你照常干自己的事。
+VchatGO 让 AstrBot 通过 Windows 微信收发文字、图片、文件和语音，也支持拍一拍和撤回。发送依赖本机微信窗口与桌面自动化。检测到全屏或键鼠忙碌时，支持暂存的消息会等待合适的发送时机。
 
-VchatGO 把本机微信接进 AstrBot：AI 能像真人一样收发消息，图片、文件、语音、拍一拍、撤回都不在话下。关键是它不打扰你——不 hook、不注入，封号风险低；回复时窗口停在屏幕外，不抢键鼠，打游戏、写文档、看视频都不会被打断。
+**[v0.2.6 更新说明](CHANGELOG.md)** · 图片已发、附言中断时，暂存队列会记住已提交的部分。回车后无法确认结果时，插件暂停自动重发，等你核对微信记录。
 
 受 NapCat 生态启发。跟随微信 4.x 版本适配。
 
@@ -24,6 +24,7 @@ VchatGO 把本机微信接进 AstrBot：AI 能像真人一样收发消息，图�
 
 - [功能概览](#功能概览)
 - [开始使用](#开始使用)
+- [从旧版升级](#从旧版升级)
 - [语音](#语音)
 - [全屏暂存](#全屏暂存)
 - [技术实现](#技术实现)
@@ -110,6 +111,14 @@ python -m pip install -r requirements.txt
 
 配置项的完整清单和默认值在 `_conf_schema.json`，设置页改完立即生效，不用重启。
 
+## 从旧版升级
+
+1. 暂停新任务，等正在发送的消息结束。备份插件配置，以及同一时间的 `fullscreen-outbox.json` 和 `fullscreen-outbox-media/`。保留原有的本机依赖和登录环境。
+2. 更新整个插件，保留原目录名和平台 ID。已有配置无需迁移。仅重载插件可能留下旧平台实例，建议重启 AstrBot，或在重载后单独刷新微信平台。
+3. 检查数据库连接、监听会话和待核对列表。先用文件传输助手测试一条文字，再恢复日常任务。
+
+回滚前先核对未决任务。旧版可能重放发送中的记录，直接覆盖队列快照也可能丢失刚刚完成的进度。详见[离线验证与升级指南](docs/offline-compatibility.md)。
+
 ## 语音
 
 语音要四个环节配合，少一个都发不出来：
@@ -127,19 +136,27 @@ python -m pip install -r requirements.txt
 
 ## 全屏暂存
 
-游戏全屏时消息不会硬发——那样会抢走你的键鼠。插件先把消息存起来，等你退出全屏再按顺序发。
+默认支持常见全屏游戏，也可以按进程名补充识别规则。暂存任务会把附件复制到本地，按片段记录发送进度。插件重启后跳过已提交的片段。**本地提交成功不代表对方已收到。**
 
-默认已经认得常见全屏游戏（比如 CS2 的无边框模式），也能按进程名加别的。
+配置 NapCat 等 QQ 适配器后，可用指定的主人账号私聊机器人管理队列。
 
-如果需要，还能接 NapCat / QQ 适配器，在全屏暂存时从 QQ 收一条确认，可以直接回「/wxgate send」立刻发，或「/wxgate drop」取消：
+| 命令 | 作用 |
+| --- | --- |
+| `/wxgate list` | 查看队列状态，待核对项会显示片段和完整 ID |
+| `/wxgate send <序号或all>` | 批准可发送的任务，可能在全屏期间操作窗口 |
+| `/wxgate drop <序号或all>` | 取消可操作的任务，不撤回已发消息 |
 
-```text
-/wxgate list          查看暂存队列
-/wxgate send <ID|all> 确认并立即发送
-/wxgate drop <ID|all> 取消暂存
-```
+### 如何处理待核对消息
 
-不装 QQ 也能暂存和自动续发，只是没有确认提示。
+例如，图片已发，附言按下回车后微信窗口失去响应。请先打开对应会话，核对附言是否已经出现，再根据结果选择一条命令。将 `<完整ID>` 替换为列表里的完整任务 ID，不要使用序号或 `all`。
+
+| 微信中的实际情况 | 命令 | 后续处理 |
+| --- | --- | --- |
+| 看得到该片段 | `/wxgate resolve <完整ID> sent` | 标记该段已发，继续剩余部分 |
+| 确认该片段未发出 | `/wxgate resolve <完整ID> retry` | 允许重新尝试未完成的部分 |
+| 不再继续此任务 | `/wxgate resolve <完整ID> discard` | 放弃整条任务剩余内容 |
+
+无法判断时先保留待核对状态。没有 QQ 也能自动暂存和续发，但待核对项不会自动重试。旧记录如果缺少片段编号，先核对整条消息，确认全部已发后再用 `discard` 关闭记录。
 
 ## 技术实现
 
@@ -186,7 +203,7 @@ python -m pip install -r requirements.txt
 
 **Q：全屏时消息没发？**
 
-先看 `/wxgate list` 有没有暂存；没有就检查 `fullscreen_defer_enabled` 和游戏识别配置。退出全屏后会自动续发。
+先看 `/wxgate list` 有没有暂存；没有就检查 `fullscreen_defer_enabled` 和游戏识别配置。普通暂存任务会在空闲后续发，待核对项请按[核对指南](#如何处理待核对消息)处理。
 
 ## 安全与隐私
 
