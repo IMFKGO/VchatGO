@@ -257,7 +257,7 @@ class SingleWindowSender:
         """所有微信实例的顶层窗（不按 pid 过滤），只给"认实例"这一步用。
 
         2026-12-20：每个候选都要过 IsWindow 校验。EnumWindows 在并发/COM
-        状态污染时会吐出已经销毁的句柄（事故现场：返回 14:42 的 5314086，
+        状态污染时会吐出已经销毁的句柄（例如已失效的窗口，
         IsWindow=False、GetWindowThreadProcessId 返回 pid=0），这些死句柄
         被当成候选后 main_hwnd() 必然认不出实例，直接 RuntimeError。
         """
@@ -1325,9 +1325,7 @@ class SingleWindowSender:
     def _session_point(self, main: int, require_list: bool = False):
         """会话列表内部的屏幕坐标；找不到列表时按左栏估算。
 
-        2026-11-27：定时图片给「爸」连续失败，日志是“列表里没有 爸 这一行
-        （当前 12 行）”。UIA 只物化首屏 12 行，爸在第 15 行；需要滚轮把
-        列表往下拨，不能只读首屏。
+        UIA 可能只物化首屏可见行，查找其他联系人时需要滚动列表。
         """
         try:
             auto = self._uia()
@@ -1374,7 +1372,7 @@ class SingleWindowSender:
         """向会话列表投 WM_MOUSEWHEEL（零光标移动）。
 
         微信 4.2 的 session_list 没有 ScrollPattern，只能走滚轮消息；
-        实测向下 3 格即可把第 15 行的「爸」露出来。恢复时只允许在仍能看到
+        实测向下 3 格即可把第 15 行的目标联系人露出来。恢复时只允许在仍能看到
         session_list 的情况下滚回去，避免误滚聊天记录。
         """
         pt = self._session_point(main, require_list=require_list)
@@ -1400,7 +1398,7 @@ class SingleWindowSender:
         UIA 缓存还是旧布局造成的。所以这里**先确认窗口没在动**再用坐标。
 
         2026-11-27：UIA 只物化首屏约 12 行；目标在下面时先滚轮下拨，找到后再
-        计算行坐标，点完把列表滚回原位。定时任务「爸」就是卡在只读首屏。
+        计算行坐标，点完把列表滚回原位。定时任务目标联系人就是卡在只读首屏。
         """
         auto = self._uia()
         root = auto.ControlFromHandle(main)
@@ -3113,6 +3111,16 @@ class SingleWindowSender:
         except Exception:  # noqa: BLE001
             log.debug("[SINGLE] 媒体发送前定位会话窗口失败（继续尝试直连）：%s", contact)
 
+    def send_queued(self, kind: str, *args):
+        """只有队列需要区分明确失败与回车后未确认。标记必须在同一把 RLock 内读取。"""
+        send = getattr(self, "send_" + kind)
+        if kind not in ("image", "file"):
+            return send(*args)
+        with self._lock:
+            self._image_maybe_sent = False
+            result = send(*args)
+            return None if result is False and self._image_maybe_sent else result
+
     def send_image(self, contact: str, path: str) -> bool:
         """图片/表情：CF_HDROP 进剪贴板 → UIA 控件级 `SendKeys('{Ctrl}v')` → 回车。
 
@@ -3373,27 +3381,32 @@ class SingleWindowSender:
                 log.exception("[SINGLE] 回车投递失败")
                 return False
             deadline = time.time() + 6.0
-            last_cleared, last_changed, last_known = None, None, False
+            last_cleared, last_changed, last_known, last_no_draft = None, None, False, False
             while time.time() < deadline:
                 time.sleep(0.5)
                 _, msgs2 = self._controls(hw)
                 after = self._tail(msgs2)
                 try:
-                    cleared = (inp.GetValuePattern().Value or "").replace("\ufffc", "") == ""
+                    raw_val = inp.GetValuePattern().Value or ""
+                    # U+FFFC 代表尚未发出的附件草稿。仅消息列表变化不足以确认发送。
+                    cleared = (raw_val == "")
+                    no_draft = ("\ufffc" not in raw_val)
                     cleared_known = True
                 except Exception:  # noqa: BLE001
                     cleared = True
+                    no_draft = False
                     cleared_known = False
                 last_cleared, last_changed = cleared, (after != before)
-                last_known = cleared_known
-                if cleared and after != before:
+                last_known, last_no_draft = cleared_known, no_draft
+                if cleared and no_draft and after != before:
                     self._d("图片发送成功 %s → %s", contact, after[-2:])
                     return True
             # 2026-12-14：判失败前把两个条件分别打出来。原来只写「没变化」，
             # 分不清是输入框没清空（真没发出去）还是消息列表没刷新（其实发出去了），
             # 上层据此决定要不要重发——判错就会重复发。
             log.warning("[SINGLE] 图片回车后未确认落地（会话=%s，输入框已清空=%s，"
-                        "消息列表有变化=%s）", contact, last_cleared, last_changed)
+                        "无草稿占位符=%s，消息列表有变化=%s）", contact, last_cleared,
+                        last_no_draft, last_changed)
             # 只有**明确读到**输入框已清空，才认定「图已被微信吃进去、只是列表没刷新」。
             # 读不到 Value 时 cleared 默认 True，那种情况不能标记，否则真丢图。
             if last_cleared and last_known:
@@ -3696,16 +3709,18 @@ class SingleWindowSender:
         with self._lock:
             try:
                 ext = os.path.splitext(str(path))[1].lower()
-                # 2026-11-28：mp4 也进 _coerce_viewable_image 会必然触发
-                # PIL.UnidentifiedImageError，白等一轮还刷错误日志。视频/音频/
-                # 文档直接走 CF_HDROP，只有图片才需要转 jpg。
-                if ext in (".mp4", ".mov", ".mkv", ".avi", ".webm", ".m4v",
-                           ".flv", ".wmv", ".mp3", ".wav", ".m4a", ".pdf",
-                           ".zip", ".rar", ".7z", ".doc", ".docx", ".xls",
-                           ".xlsx", ".ppt", ".pptx"):
-                    send_path, tmp = path, None
-                else:
+                # 2026-12-23：改成「只有真图片才进 _coerce_viewable_image」。
+                # 原来维护一张「已知非图片扩展名」白名单，没列进去的（.txt/.csv/
+                # .json/.md/…）一律送进 PIL，必然抛 UnidentifiedImageError 并刷
+                # 一大段堆栈；虽然最后按原文件发出去了，但日志像出事了，而且每加
+                # 一种新格式就得补一次名单。反过来只认图片格式，其余一律 CF_HDROP，
+                # 一劳永逸。
+                _IMAGE_EXTS = {".jpg", ".jpeg", ".png", ".gif", ".bmp", ".webp",
+                               ".avif", ".heif", ".heic", ".tif", ".tiff", ".ico"}
+                if ext in _IMAGE_EXTS:
                     send_path, tmp = self._coerce_viewable_image(path)
+                else:
+                    send_path, tmp = path, None
                 try:
                     return self._send_image_locked(contact, send_path)
                 finally:

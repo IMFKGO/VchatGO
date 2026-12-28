@@ -33,9 +33,9 @@ from astrbot.api.platform import (
 )
 
 from .config import DEFAULTS, effective_config
-from . import obs
+from . import obs, outbox
 from .sender import uia_sender as _uia_sender_mod
-from .sender.fullscreen_outbox import OutboxStore
+from .sender.fullscreen_outbox import MediaCopyError, OutboxStore
 from .status import StatusBus
 
 from astrbot.api import logger as log
@@ -364,6 +364,7 @@ class VchatGOAdapter(Platform):
         self._outbox_task: asyncio.Task | None = None
         self._outbox_lock = asyncio.Lock()
         self._outbox_wake = asyncio.Event()
+        self._outbox_storage_error = ""
         self._outbox_last_notice = 0.0
 
         global _CURRENT_ADAPTER
@@ -822,23 +823,35 @@ class VchatGOAdapter(Platform):
             return
         try:
             self._outbox_items = self._outbox_store.load()
-        except Exception:  # noqa: BLE001
-            log.exception("[fullscreen-outbox] 读取队列失败，从空队列开始")
-            self._outbox_items = []
-        if self._outbox_items:
-            log.info("[fullscreen-outbox] 恢复 %d 条暂存消息，等待屏幕空闲后发送",
-                     len(self._outbox_items))
+        except Exception as exc:
+            self._pause_outbox(exc)
+            return
+        self._outbox_storage_error = ""
+        self._outbox_closing = False
         self._outbox_task = asyncio.create_task(self._outbox_loop())
 
-    def _stop_outbox(self) -> None:
-        if self._outbox_task:
-            self._outbox_task.cancel()
+    async def _stop_outbox(self) -> None:
+        self._outbox_closing = True
+        task = self._outbox_task
+        if task is not None and task is not asyncio.current_task():
+            if not task.done() and not task.cancelling():
+                task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        # 入队或人工确认也可能正在写盘。重载前排空写入，不另存内存快照。
+        async with self._outbox_lock:
             self._outbox_task = None
-        try:
-            if self._outbox_items:
-                self._outbox_store.save(self._outbox_items)
-        except Exception:  # noqa: BLE001
-            pass
+
+    def _pause_outbox(self, exc: Exception) -> None:
+        self._outbox_storage_error = f"暂存读写失败，队列暂停，请检查磁盘后重载：{type(exc).__name__}"
+        log.exception("[fullscreen-outbox] %s", self._outbox_storage_error)
+        self.bus.update(last_error=self._outbox_storage_error)
+        obs.failure("outbox", "OUTBOX_STORAGE_ERROR", exc, retryable=False)
+
+    def _require_outbox(self) -> None:
+        if getattr(self, "_outbox_closing", False):
+            raise OSError("暂存队列正在关闭")
+        if getattr(self, "_outbox_storage_error", ""):
+            raise OSError(self._outbox_storage_error)
 
     def _cfg_bool(self, key: str, default: bool = True) -> bool:
         raw = self.cfg.get(key, default)
@@ -892,7 +905,8 @@ class VchatGOAdapter(Platform):
             for p in item.get(key) or []:
                 names.append(Path(str(p)).name)
         for v in item.get("voices") or []:
-            names.append(Path(str((v or {}).get("path") or "")).name)
+            path = v.get("path") if isinstance(v, dict) else v
+            names.append(Path(str(path or "")).name)
         return [n for n in names if n]
 
     @staticmethod
@@ -901,7 +915,7 @@ class VchatGOAdapter(Platform):
         return text[:limit] + ("…" if len(text) > limit else "")
 
     def _outbox_line(self, item: dict, seq: int = 0) -> str:
-        """给人看的清单行：序号、目标、内容，不塞内部 ID / 文件名 / 参数。"""
+        """普通任务展示序号、目标和内容，待核对任务附具体段和完整 ID。"""
         media = self._media_names(item)
         preview = self._preview_text(item.get("text") or "")
         target = str(item.get("target") or item.get("contact") or "")
@@ -916,6 +930,8 @@ class VchatGOAdapter(Platform):
         else:
             body = preview or "空内容"
         prefix = f"{seq}. " if seq else ""
+        if item.get("status") == "unknown":
+            body += f" ｜{item.get('inflight_part') or 'legacy'} ｜{item['id']}"
         return f"{prefix}{target}｜{body}"
 
     async def _notify_queue(self, reason: str, force: bool = False) -> None:
@@ -940,7 +956,7 @@ class VchatGOAdapter(Platform):
         for seq, i in enumerate(shown, 1):
             # 2026-12-13 主人：不要时间。这是入队时刻，不代表会那时发，
             # 写上去反而误导「到点会发」。
-            status = {"approved": "已确认", "sending": "发送中", "failed": "失败"}.get(
+            status = {"approved": "已确认", "sending": "发送中", "failed": "失败", "unknown": "待核对"}.get(
                 str(i.get("status")), "待发")
             lines.append(f"[{status}] " + self._outbox_line(i, seq))
         more = f"\n… 另有 {len(items) - 5} 条" if len(items) > 5 else ""
@@ -951,7 +967,9 @@ class VchatGOAdapter(Platform):
         text = (
             f"【微信暂存】{reason_text}，{len(items)} 条待发\n"
             + "\n".join(lines) + more
-            + "\n打完自动发；想现在就发，直接说一声即可。"
+            + ("\n待核对项不自动发，请用 /wxgate list 查看。" if
+               any(i.get("status") == "unknown" for i in items)
+               else "\n打完自动发；想现在就发，直接说一声即可。")
         )
         # 图片/文件随通知一并发出（最多 4 个），让主人看见内容而不是一串文件名
         media_paths = []
@@ -960,7 +978,7 @@ class VchatGOAdapter(Platform):
                 if p and Path(str(p)).is_file():
                     media_paths.append(str(p))
             for v in i.get("voices") or []:
-                p = str((v or {}).get("path") or "")
+                p = str((v.get("path") if isinstance(v, dict) else v) or "")
                 if p and Path(p).is_file():
                     media_paths.append(p)
         ok = await _notify_qq(self._qq_platform_id(), owner, text,
@@ -968,11 +986,21 @@ class VchatGOAdapter(Platform):
         log.info("[fullscreen-outbox] QQ 暂存提示 → %s：%s", owner, "ok" if ok else "FAIL")
 
     async def _outbox_save_locked(self) -> None:
-        items = self._outbox_items
-        await asyncio.to_thread(self._outbox_store.save, items)
+        self._require_outbox()
+        write = asyncio.create_task(asyncio.to_thread(self._outbox_store.save, self._outbox_items))
+        try:
+            try:
+                await asyncio.shield(write)
+            except asyncio.CancelledError:
+                await write  # 释放队列锁前等当前原子替换完成
+                raise
+        except Exception as exc:
+            self._pause_outbox(exc)
+            raise
 
     async def _enqueue_outbox(self, record: dict, reason: str) -> dict:
         """落盘并唤醒 worker；同内容已暂存时复用旧记录，避免重复发。"""
+        self._require_outbox()
         record.setdefault("id", self._outbox_store.new_id())
         record.setdefault("created", time.time())
         record.setdefault("status", "pending")
@@ -983,18 +1011,17 @@ class VchatGOAdapter(Platform):
         record.setdefault("trace_id", obs.trace_id(message_id=record.get("id")))
         record["reason"] = reason
         async with self._outbox_lock:
+            self._require_outbox()
             existing = None
             for item in self._outbox_items:
-                if item.get("dedupe_key") and item.get("dedupe_key") == record.get("dedupe_key"):
-                    existing = item
-                    break
-                if item.get("contact") != record.get("contact"):
+                # 兼容已有 JSON 的 dedupe_key；它不包含账号、实际目标和部分发送语义。
+                if not record.get("dedupe_key") or item.get("dedupe_key") != record["dedupe_key"]:
                     continue
-                if item.get("text") != record.get("text"):
+                scope = ("source", "account", "owner_wxid", "contact", "target", "text",
+                         "text_after_media")
+                if any(item.get(field) != record.get(field) for field in scope):
                     continue
-                if item.get("images") != record.get("images"):
-                    continue
-                if item.get("files") != record.get("files"):
+                if not await asyncio.to_thread(OutboxStore.same_media, item, record):
                     continue
                 existing = item
                 break
@@ -1018,6 +1045,7 @@ class VchatGOAdapter(Platform):
             sent = item.setdefault("sent_parts", [])
             if part not in sent:
                 sent.append(part)
+            item["inflight_part"] = ""
             await self._outbox_save_locked()
 
     async def _outbox_set(self, item: dict, **changes) -> None:
@@ -1029,21 +1057,25 @@ class VchatGOAdapter(Platform):
                                   images: list[str], files: list[str],
                                   voices: list[str], reason: str,
                                   trace_id: str = "") -> dict:
+        self._require_outbox()
         item_id = self._outbox_store.new_id()
-        copied_images = await asyncio.to_thread(
-            self._outbox_store.copy_media, item_id, images, "image")
-        copied_files = await asyncio.to_thread(
-            self._outbox_store.copy_media, item_id, files, "file")
-        copied_voices: list[dict] = []
+        try:
+            copied_images = await asyncio.to_thread(
+                self._outbox_store.copy_media, item_id, images, "image")
+            copied_files = await asyncio.to_thread(
+                self._outbox_store.copy_media, item_id, files, "file")
+            voice_paths = await asyncio.to_thread(
+                self._outbox_store.copy_media, item_id, voices, "voice")
+        except MediaCopyError as exc:
+            self.bus.update(last_error=str(exc))
+            obs.failure("outbox", "MEDIA_COPY_FAILED", str(exc), trace=trace_id,
+                        retryable=False, outbox_id=item_id, target=target)
+            _record_send_failure("outbox", target, "WC_MEDIA_COPY_FAILED", str(exc),
+                                 trace=trace_id, stage="outbox", retryable=False)
+            raise
         device_key = str(self.cfg.get("voice_device_key") or "")
-        for path in voices:
-            copied = await asyncio.to_thread(
-                self._outbox_store.copy_media, item_id, [path], "voice")
-            if copied:
-                copied_voices.append({
-                    "path": copied[0], "channel": "",
-                    "borrow": "", "device_key": device_key,
-                })
+        copied_voices = [{"path": path, "channel": "", "borrow": "", "device_key": device_key}
+                         for path in voice_paths]
         record = {
             "id": item_id,
             "contact": contact,
@@ -1065,7 +1097,7 @@ class VchatGOAdapter(Platform):
             "trace_id": trace_id or obs.trace_id(message_id=item_id),
         }
         if not (copied_images or copied_files or copied_voices or str(text or "").strip()):
-            # 媒体复制全失败且没有正文：不要建空记录让 worker 当“发送成功”清掉。
+            # 无正文也无附件时，不创建空任务。
             await asyncio.to_thread(self._outbox_store.cleanup, item_id)
             log.warning("[fullscreen-outbox] 暂存空记录，已放弃：%s → %s",
                         contact, target)
@@ -1100,14 +1132,12 @@ class VchatGOAdapter(Platform):
     async def _outbox_expire(self) -> None:
         ttl = self._defer_max_sec()
         now = time.time()
-        expired = [
-            i for i in self._outbox_items
-            if now - float(i.get("created") or now) > ttl
-            and str(i.get("status") or "") not in ("sending",)
-        ]
-        if not expired:
-            return
         async with self._outbox_lock:
+            expired = [i for i in self._outbox_items
+                       if i.get("status") in ("pending", "approved", "failed")
+                       and now - float(i.get("resumed_at") or i.get("created") or now) > ttl]
+            if not expired:
+                return
             self._outbox_items[:] = [i for i in self._outbox_items if i not in expired]
             await self._outbox_save_locked()
         for item in expired:
@@ -1131,7 +1161,12 @@ class VchatGOAdapter(Platform):
 
     async def _outbox_loop(self) -> None:
         log.info("[fullscreen-outbox] worker 启动")
-        while not self._stopping:
+        if any(i.get("status") == "unknown" for i in self._outbox_items):
+            try:
+                await self._notify_queue("重启后有消息待核对，输入 /wxgate list 查看", force=True)
+            except Exception:
+                log.exception("[fullscreen-outbox] 恢复通知失败")
+        while not self._stopping and not getattr(self, "_outbox_storage_error", ""):
             try:
                 await asyncio.wait_for(self._outbox_wake.wait(), timeout=0.5)
                 self._outbox_wake.clear()
@@ -1156,27 +1191,33 @@ class VchatGOAdapter(Platform):
                         and _keyboard_busy(1.5)):
                     continue
                 async with self._outbox_lock:
-                    item["status"] = "sending"
+                    if self._outbox_pick(state) is not item or self._stopping:
+                        continue
+                    item["approved"] = item.get("status") == "approved"
+                    item.update(status="sending", inflight_part="")
                     item["attempts"] = int(item.get("attempts") or 0) + 1
                     await self._outbox_save_locked()
                 log.info("[fullscreen-outbox] 开始发送 %s → %s（第 %d 次，屏幕=%s）",
                          item.get("id"), item.get("target"), item.get("attempts"),
                          state.get("reason"))
-                ok, err = await self._deliver_outbox(item, force=str(item.get("status")) == "approved"
-                                                     or bool(item.get("approved")))
+                ok, err = await self._deliver_outbox(item, force=bool(item.get("approved")))
+                if item.get("status") == "unknown":
+                    await self._notify_queue(f"{item['id']} 发送结果待核对，不会重发", force=True)
+                    continue
                 if ok:
                     await self._outbox_remove(item.get("id") or "")
                     log.info("[fullscreen-outbox] 发送成功 %s", item.get("id"))
                     continue
                 # 失败：全屏导致就继续等；其他错误最多重试 3 次。
-                retryable = "全屏" in str(err) or "screen" in str(err).lower()
-                attempts = int(item.get("attempts") or 0)
+                retryable = err.startswith("SCREEN_BUSY ")
+                attempts = max(0, int(item.get("attempts") or 0) - int(retryable))
                 # 2026-12-12：主人已在 QQ 里显式批准（approved）的条目，重试时
                 # **保留授权**。原先这里无条件 approved=False，一次失败就把主人的
                 # 「现在发」作废，之后每轮被键鼠闸静默 continue，主人只看到
                 # 「已确认」却永远收不到消息。授权不因失败而失效。
                 was_approved = bool(item.get("approved")) or str(item.get("status")) == "approved"
-                if retryable or attempts < 3:
+                # 缺件不会因重试恢复，直接进入现有 failed 列表供人工处理。
+                if not err.startswith("MEDIA_MISSING ") and (retryable or attempts < 3):
                     # 2026-12-05 20:30 主人实测：首轮失败静默 7 分钟（20:30→20:37），
                     # 直到第 3 次失败才发 QQ 提示，主人完全不知道任务没发出去。
                     # 首轮非全屏失败（如"打不开会话"）立刻提示一次，后面重试照常。
@@ -1191,7 +1232,7 @@ class VchatGOAdapter(Platform):
                         _gap = 30
                     await self._outbox_set(item,
                                           status="approved" if was_approved else "pending",
-                                          approved=was_approved,
+                                          approved=was_approved, attempts=attempts,
                                           last_error=str(err)[:300],
                                           retry_after=time.time() + _gap)
                 else:
@@ -1210,7 +1251,7 @@ class VchatGOAdapter(Platform):
                     _record_send_failure(
                         "outbox", str(item.get("contact") or item.get("target") or ""),
                         "WC_OUTBOX_SEND_FAILED",
-                        f"暂存消息重试 {item.get('attempts')} 次仍未发出：{str(err)[:240]}；"
+                        f"暂存消息第 {item.get('attempts')} 次尝试未完成：{str(err)[:240]}；"
                         f"outbox={item.get('id')}",
                         trace=str(item.get("trace_id") or ""), stage="outbox",
                         retryable=False, error_type="OutboxSendFailed",
@@ -1223,7 +1264,7 @@ class VchatGOAdapter(Platform):
                 await asyncio.sleep(2)
 
     async def _deliver_outbox(self, item: dict, force: bool = False) -> tuple[bool, str]:
-        """按记录顺序发送；sent_parts 保证重试不会重复已成功的段落。"""
+        """依序提交，只跳过已确认的段。未拿到明确结果时等待手工核对。"""
         from .sender.postmsg_sender import ScreenBusy
         from .sender.uia_native import FORCE_FULLSCREEN
 
@@ -1235,6 +1276,14 @@ class VchatGOAdapter(Platform):
                   outbox_id=item.get("id"), target=target,
                   parts=[k for k in ("text", "images", "files", "voices")
                          if item.get(k)])
+        if item.get("status") == "unknown":
+            return False, "待核对，禁止自动重发"
+        parts = outbox.remaining(item)
+        for part in parts:
+            if part.missing():
+                return False, f"MEDIA_MISSING {part.key} 暂存附件缺失"
+        if not parts:
+            return True, ""
         account = str(item.get("account") or "bot").strip().lower()
         try:
             if account in ("owner", "me", "self", "主人"):
@@ -1249,96 +1298,84 @@ class VchatGOAdapter(Platform):
             return False, f"发送器未就绪：{exc}"
 
         token = FORCE_FULLSCREEN.set(True) if force else None
-        sent = set(item.get("sent_parts") or [])
         try:
-            text = str(item.get("text") or "")
-            text_after = bool(item.get("text_after_media"))
-            if text and not text_after and "text" not in sent:
-                if not await asyncio.to_thread(sender.send_text, target, text, None):
-                    return False, "send_text 返回 False"
-                await self._outbox_mark_part(item, "text")
+            for part in parts:
+                if part.kind == "image" and part.key != "image:0":
+                    await asyncio.sleep(0.8)  # 保留连续粘贴之间的稳定时间
+                if part.missing():
+                    return False, f"MEDIA_MISSING {part.key} 暂存附件缺失"
+                args = (target, part.value)
+                if part.kind == "text":
+                    args += (None,)
+                elif part.kind == "voice":
+                    channel = part.options.get("channel")
+                    borrow = part.options.get("borrow")
+                    if not channel:
+                        try:
+                            channel, borrow = await asyncio.to_thread(self._voice_runtime)
+                        except Exception as exc:
+                            return False, f"语音通道未就绪：{type(exc).__name__}"
+                    args += (channel, borrow, str(part.options.get("device_key") or ""))
 
-            for idx, path in enumerate(item.get("images") or []):
-                key = f"image:{idx}"
-                if key in sent or not Path(path).is_file():
-                    continue
-                # 2026-12-14 主人实测：连发多图时最后两张重复。根因是单窗发送器
-                # 靠剪贴板粘贴，前一张刚发完剪贴板还没稳，下一张立刻粘会串。
-                # 每张之间留出间隔（第 2 张起），让微信把上一张落定。
-                if idx > 0:
-                    await asyncio.sleep(0.8)
-                if not await asyncio.to_thread(sender.send_image, target, path):
-                    return False, f"图片发送失败：{Path(path).name}"
-                await self._outbox_mark_part(item, key)
-
-            for idx, path in enumerate(item.get("files") or []):
-                key = f"file:{idx}"
-                if key in sent or not Path(path).is_file():
-                    continue
-                if not await asyncio.to_thread(sender.send_file, target, path):
-                    return False, f"文件发送失败：{Path(path).name}"
-                await self._outbox_mark_part(item, key)
-
-            for idx, voice in enumerate(item.get("voices") or []):
-                key = f"voice:{idx}"
-                if key in sent:
-                    continue
-                v = voice if isinstance(voice, dict) else {"path": str(voice)}
-                path = str(v.get("path") or "")
-                if not Path(path).is_file():
-                    continue
-                voice_channel = str(v.get("channel") or "")
-                voice_borrow = str(v.get("borrow") or "")
-                if not voice_channel:
-                    try:
-                        voice_channel, voice_borrow = await asyncio.to_thread(self._voice_runtime)
-                    except Exception:  # noqa: BLE001
-                        pass
-                ok = await asyncio.to_thread(
-                    sender.send_voice, target, path,
-                    voice_channel, voice_borrow,
-                    str(v.get("device_key") or ""),
-                )
-                if ok is False or ok == "voice_too_long":
-                    return False, f"语音发送失败：{Path(path).name}"
-                await self._outbox_mark_part(item, key)
-
-            if text and text_after and "text" not in sent:
-                if not await asyncio.to_thread(sender.send_text, target, text, None):
-                    return False, "send_text 返回 False"
-                await self._outbox_mark_part(item, "text")
+                # 先持久化具体段，再调用微信。异常退出时绝不凭时间推断结果。
+                await self._outbox_set(item, status="sending", inflight_part=part.key)
+                try:
+                    ok = await asyncio.to_thread(outbox.submit, sender, part.kind, *args)
+                    if part.kind == "voice" and ok == "voice_too_long":
+                        ok = await asyncio.to_thread(outbox.submit, sender, "file", target, part.value)
+                    if ok is not True and ok is not False:
+                        raise RuntimeError("发送器没有返回明确结果")
+                except ScreenBusy as exc:
+                    await self._outbox_set(item, inflight_part="")
+                    return False, f"SCREEN_BUSY 全屏中：{exc}"
+                except Exception as exc:
+                    error = f"发送结果不明 {part.key} ({type(exc).__name__})"
+                    await self._outbox_set(item, status="unknown", approved=False, last_error=error)
+                    obs.failure("outbox", "OUTBOX_UNKNOWN", error, trace=tid,
+                                retryable=False, outbox_id=item.get("id"), part=part.key)
+                    return False, error
+                if not ok:
+                    await self._outbox_set(item, inflight_part="")
+                    return False, f"{part.key} 发送失败"
+                await self._outbox_mark_part(item, part.key)
+                obs.event("outbox", "part_submitted", trace=tid,
+                          outbox_id=item.get("id"), part=part.key)
 
             obs.event("outbox", "deliver_done", trace=tid,
                       outbox_id=item.get("id"), target=target,
                       sentParts=list(item.get("sent_parts") or []))
             return True, ""
-        except ScreenBusy as exc:
-            return False, f"全屏中：{exc}"
-        except Exception as exc:  # noqa: BLE001
-            return False, f"{type(exc).__name__}: {exc}"
         finally:
             if token is not None:
                 FORCE_FULLSCREEN.reset(token)
 
     async def deferred_list(self) -> str:
+        if getattr(self, "_outbox_storage_error", ""):
+            return self._outbox_storage_error
         async with self._outbox_lock:
             items = list(self._outbox_items)
-        active = [i for i in items if str(i.get("status")) in ("pending", "approved", "sending", "failed")]
+        active = [i for i in items if str(i.get("status")) in ("pending", "approved", "sending", "failed", "unknown")]
         if not active:
             return "微信暂存队列为空。"
         state = self._screen_state()
         lines = [f"微信暂存 {len(active)} 条；屏幕：{'忙' if state.get('busy') else '空闲'}"]
-        for seq, item in enumerate(active[:10], 1):
+        for seq, item in enumerate(active, 1):
+            if seq > 10 and item.get("status") != "unknown":
+                continue
             status = {"pending": "待发", "approved": "已确认", "sending": "发送中",
-                      "failed": "失败"}.get(str(item.get("status")), str(item.get("status")))
+                      "failed": "失败", "unknown": "待核对"}.get(str(item.get("status")), str(item.get("status")))
             lines.append(f"[{status}] " + self._outbox_line(item, seq))
-        if len(active) > 10:
-            lines.append(f"… 另有 {len(active) - 10} 条")
+        hidden = sum(i.get("status") != "unknown" for i in active[10:])
+        if hidden:
+            lines.append(f"… 另有 {hidden} 条")
+        if any(i.get("status") == "unknown" for i in active):
+            lines.append("核对微信后用 /wxgate resolve <完整ID> sent|retry|discard。"
+                         "sent 标记该段已发，retry 允许补发，discard 放弃余下任务。")
         return "\n".join(lines)
 
     def _active_outbox(self) -> list[dict]:
         return [i for i in self._outbox_items
-                if str(i.get("status")) in ("pending", "approved", "sending", "failed")]
+                if str(i.get("status")) in ("pending", "approved", "sending", "failed", "unknown")]
 
     def _select_outbox(self, spec: str) -> list[dict]:
         spec = str(spec or "").strip()
@@ -1353,11 +1390,36 @@ class VchatGOAdapter(Platform):
             return [active[n - 1]] if 1 <= n <= len(active) else []
         return [i for i in self._outbox_items if str(i.get("id")) == spec]
 
+    async def deferred_resolve(self, item_id: str, decision: str) -> tuple[bool, str]:
+        """只供主人核对单条完整 ID，普通批准和 LLM 批量操作均不能代替。"""
+        async with self._outbox_lock:
+            if getattr(self, "_outbox_storage_error", ""):
+                return False, self._outbox_storage_error
+            item = next((i for i in self._outbox_items if i.get("id") == item_id), None)
+            if item is None or not item_id.startswith("wxg-"):
+                return False, "请指定待核对任务的完整 ID"
+            try:
+                done = outbox.resolve(item, decision, time.time())
+            except ValueError as exc:
+                return False, str(exc)
+            if done:
+                self._outbox_items.remove(item)
+            await self._outbox_save_locked()
+        obs.event("outbox", "resolved", outbox_id=item_id, decision=decision)
+        if done:
+            await asyncio.to_thread(self._outbox_store.cleanup, item_id)
+            return True, "已放弃剩余内容" if decision == "discard" else "已核对完成"
+        self._outbox_wake.set()
+        return True, "已核对，余下内容等待空闲发送"
+
     async def deferred_confirm(self, spec: str = "all") -> tuple[bool, str]:
         if not self._defer_enabled():
             return False, "全屏暂存已关闭（fullscreen_defer_enabled=false）"
         async with self._outbox_lock:
-            hits = self._select_outbox(spec)
+            if getattr(self, "_outbox_storage_error", ""):
+                return False, self._outbox_storage_error
+            hits = [i for i in self._select_outbox(spec)
+                    if i.get("status") in ("pending", "approved", "failed")]
             if not hits:
                 return False, f"没找到暂存消息：{spec or '(空)'}"
             for item in hits:
@@ -1370,7 +1432,10 @@ class VchatGOAdapter(Platform):
 
     async def deferred_drop(self, spec: str = "all") -> tuple[bool, str]:
         async with self._outbox_lock:
-            hits = self._select_outbox(spec)
+            if getattr(self, "_outbox_storage_error", ""):
+                return False, self._outbox_storage_error
+            hits = [i for i in self._select_outbox(spec)
+                    if i.get("status") in ("pending", "approved", "failed")]
             if not hits:
                 return False, f"没找到暂存消息：{spec or '(空)'}"
             ids = {str(i.get("id")) for i in hits}
@@ -1429,7 +1494,7 @@ class VchatGOAdapter(Platform):
             log.warning("[adapter] 停树自愈巡检失败", exc_info=True)
         self._stop_watchdog()
         self._stop_media_sweeper()
-        self._stop_outbox()
+        await self._stop_outbox()
         self._drop_voice_runtime()
         # 2026-11-27 审计 WF-15：主人号发送器缓存要显式关，不等 GC
         for key, snd in list(getattr(self, "_owner_senders", {}).items()):
@@ -1690,8 +1755,11 @@ class VchatGOAdapter(Platform):
                 item_id = self._outbox_store.new_id()
                 copied = []
                 if path:
-                    copied = await asyncio.to_thread(
-                        self._outbox_store.copy_media, item_id, [path], "image")
+                    try:
+                        copied = await asyncio.to_thread(
+                            self._outbox_store.copy_media, item_id, [path], "image")
+                    except MediaCopyError as exc:
+                        return {"ok": False, "target": target, "busy": True, "error": str(exc)}
                 if not copied and not str(text or "").strip():
                     return {"ok": False, "target": target,
                             "error": "全屏中且图片复制失败，暂存未建立"}
@@ -1709,7 +1777,10 @@ class VchatGOAdapter(Platform):
                     "dedupe_key": f"task|{contact}|{text}|{path}",
                     "source": "task",
                 }
-                record = await self._enqueue_outbox(record, reason)
+                try:
+                    record = await self._enqueue_outbox(record, reason)
+                except OSError as exc:
+                    return {"ok": False, "error": str(exc), "sent": []}
                 log.info("[adapter] 定时消息 → %s：%s，已暂存 %s", target, reason,
                          record.get("id"))
                 return {"ok": True, "deferred": True, "busy": True,
@@ -1747,8 +1818,11 @@ class VchatGOAdapter(Platform):
             item_id = self._outbox_store.new_id()
             copied = []
             if with_image and path:
-                copied = await asyncio.to_thread(
-                    self._outbox_store.copy_media, item_id, [path], "image")
+                try:
+                    copied = await asyncio.to_thread(
+                        self._outbox_store.copy_media, item_id, [path], "image")
+                except MediaCopyError as exc:
+                    return {"ok": False, "target": target, "busy": True, "error": str(exc)}
             body_text = str(text or "").strip() if with_text else ""
             if not copied and not body_text:
                 return {"ok": False, "busy": True,
@@ -1762,7 +1836,10 @@ class VchatGOAdapter(Platform):
                 "dedupe_key": f"task|{contact}|{body_text}|{path if with_image else ''}",
                 "source": "task",
             }
-            record = await self._enqueue_outbox(record, reason)
+            try:
+                record = await self._enqueue_outbox(record, reason)
+            except OSError as exc:
+                return {"ok": False, "error": str(exc), "sent": list(sent)}
             log.info("[adapter] 定时消息撞全屏，已暂存 %s → %s", record.get("id"), target)
             return {"ok": True, "deferred": True, "busy": True,
                     "id": record.get("id"), "target": target,
@@ -1876,9 +1953,9 @@ class VchatGOAdapter(Platform):
     async def resolve_contact(self, target: str) -> str:
         """把主人说的会话名/群名解析成 session id。
 
-        2026-12-02：主人在私聊里说“撤回机械群那条”，模型只拿到当前私聊的
+        2026-12-02：主人在私聊里说“撤回项目群那条”，模型只拿到当前私聊的
         session id，于是 recall 只查私聊。这里允许 target 是群名的一部分：
-        “机械群”会先去掉末尾“群”，再用“机械”去匹配“BX2027机械组”。
+        “项目群”会先去掉末尾“群”，再用“项目”去匹配“示例项目组”。
         返回空表示没匹配到，调用方应明确追问，不能默默撤当前会话。
         """
         raw = str(target or "").strip()
@@ -1891,8 +1968,8 @@ class VchatGOAdapter(Platform):
         except Exception as exc:  # noqa: BLE001
             log.warning("[adapter] 会话名解析失败 %s：%s", raw, exc)
             sessions = []
-        # WCDB 会话列表偶发拿不到昵称；发送名缓存里通常已经有“BX2027机械组”
-        # 这类实际发过的目标，补进来让“机械群”仍能解析。
+        # WCDB 会话列表偶发拿不到昵称；发送名缓存里通常已经有“示例项目组”
+        # 这类实际发过的目标，补进来让“项目群”仍能解析。
         seen_ids = {str(s.get("username") or "") for s in sessions if isinstance(s, dict)}
         for cid, name in (getattr(self, "_send_names", {}) or {}).items():
             if cid and cid not in seen_ids:
@@ -1926,7 +2003,7 @@ class VchatGOAdapter(Platform):
         return ""
 
     async def resolve_contact_from_text(self, text: str) -> str:
-        """从“撤回机械群那条”这类原话里猜目标会话；猜不到返回空。"""
+        """从“撤回项目群那条”这类原话里猜目标会话；猜不到返回空。"""
         raw = str(text or "").strip()
         if not raw:
             return ""
@@ -1939,14 +2016,14 @@ class VchatGOAdapter(Platform):
             if cid and cid not in seen_ids:
                 sessions.append({"username": cid, "nickname": name, "last": 0})
                 seen_ids.add(cid)
-        # 先认完整群名：主人可能直接打“BX2027机械组”。
+        # 先认完整群名：主人可能直接打“示例项目组”。
         for s in sessions:
             if not isinstance(s, dict):
                 continue
             nick = str(s.get("nickname") or "").strip()
             if nick and nick in raw:
                 return str(s.get("username") or "")
-        # 再认“撤回机械群的那条”里的“机械群”；去掉“群”后做子串匹配。
+        # 再认“撤回项目群的那条”里的“项目群”；去掉“群”后做子串匹配。
         m = re.search(r"撤回\s*([^，。！？\s]{1,20}?)(?:的|那|里|群|消息|信息|吧|$)", raw)
         if not m:
             return ""
@@ -1960,7 +2037,7 @@ class VchatGOAdapter(Platform):
         if not text:
             return
         # 撤回失败提示本身也会被发到私聊；不能让它成为下一条“最近发送”，
-        # 否则主人再说“撤回机械群那条”时会把这条失败提示撤掉。
+        # 否则主人再说“撤回项目群那条”时会把这条失败提示撤掉。
         if text.startswith(("撤不了：", "没撤成：")):
             return
         now = time.time()
@@ -2030,7 +2107,7 @@ class VchatGOAdapter(Platform):
 
         微信窗口是 2 分钟硬限制，不做 15 秒冷却/每小时 N 次那种配额；
         一次最多 3 条，按从新到旧逐条右键撤回。target 可以是群名/群名片段；
-        主人在私聊里说“撤回机械群那条”时，必须靠它切到真正的群。
+        主人在私聊里说“撤回项目群那条”时，必须靠它切到真正的群。
         """
         try:
             n = max(1, min(3, int(count or 1)))
@@ -2637,12 +2714,16 @@ class VchatGOAdapter(Platform):
                 if state.get("busy") and self._defer_enabled():
                     # 这条仍带着图片/文件/语音时，必须整条入队：只暂存文字会把
                     # 媒体留在调用栈外丢掉（事故里的视频就是这么没的）。
-                    record = await self._queue_chat_message(
-                        contact=contact, target=target, text=text,
-                        images=images, files=files, voices=voices,
-                        reason=str(state.get("reason") or "全屏/游戏前台"),
-                        trace_id=tid,
-                    )
+                    try:
+                        record = await self._queue_chat_message(
+                            contact=contact, target=target, text=text,
+                            images=images, files=files, voices=voices,
+                            reason=str(state.get("reason") or "全屏/游戏前台"),
+                            trace_id=tid,
+                        )
+                    except (MediaCopyError, OSError):
+                        # 已上报告警；避免上游把可能已发出的段落整条重发。
+                        return
                     log.info("[adapter] 全屏中文本发送失败，整条已暂存 %s → %s",
                              record.get("id"), target)
                     return
@@ -2674,12 +2755,16 @@ class VchatGOAdapter(Platform):
                 log.warning("[adapter] fullscreen_defer_enabled=false，%s 剩余媒体未暂存", label)
                 return
             state = self._screen_state()
-            record = await self._queue_chat_message(
-                contact=contact, target=target, text="",
-                images=images_tail, files=files_tail, voices=voices_tail,
-                reason=str(state.get("reason") or "全屏/游戏前台"),
-                trace_id=tid,
-            )
+            try:
+                record = await self._queue_chat_message(
+                    contact=contact, target=target, text="",
+                    images=images_tail, files=files_tail, voices=voices_tail,
+                    reason=str(state.get("reason") or "全屏/游戏前台"),
+                    trace_id=tid,
+                )
+            except (MediaCopyError, OSError):
+                # 已上报告警；避免上游把可能已发出的段落整条重发。
+                return
             log.info("[adapter] 全屏中，%s剩余媒体已暂存 %s → %s",
                      label, record.get("id"), target)
 
@@ -2708,18 +2793,7 @@ class VchatGOAdapter(Platform):
                 self.bus.note_out(contact, "[图片]")
                 _clear_send_failure("image", target)
             else:
-                # 2026-12-07 主人「18:45 发的链接打完游戏没补」：发送器内部
-                # 「主人正在操作键鼠」红线会让 send_image/send_file 返回 False，
-                # 但进这分支时屏幕状态可能已经变成 busy（send_begin 那次判定
-                # 是空闲）。文本分支早就有「失败后补查 busy 整条入队」，媒体分支
-                # 漏了，只记 retryable=True 就丢掉。这里对齐文本分支。
-                # 2026-12-07 20:30 修正：只把「真正全屏/游戏」导致的失败入队。
-                # 上一版「失败即入队」是错的：20:22 主人不在电脑前，
-                # quns=5 实测 busy=False，真正原因是 UIA 树空（微信控件没物化）
-                # 导致「打不开会话」；入队后 worker 每 2 分钟重试、每次发 QQ
-                # 通知刷屏，还把 reason 写成 quns=5 误导成全屏。
-                # UIA 树空是暂时故障，微信控件恢复后下一次正常派活会重发，
-                # 不该进 outbox 反复骚扰。
+                # 发送期间可能进入全屏或开始操作键鼠，其他失败不进入全屏队列。
                 state = self._screen_state()
                 # 2026-12-08 17:25：原来只认「全屏/游戏」，但发送器在
                 # 「主人在用键鼠」时也会放弃（已改抛 ScreenBusy）。
@@ -2727,9 +2801,6 @@ class VchatGOAdapter(Platform):
                 kb_busy = _keyboard_busy()
                 if (state.get("busy") or kb_busy) and self._defer_enabled():
                     await _queue_media_tail("图片", images[idx:], files, voices)
-                    log.info("[adapter] 图片失败（%s），剩余媒体已暂存 → %s",
-                             state.get("reason") if state.get("busy") else "主人在用键鼠",
-                             target)
                     return
                 obs.inc("sendMediaFail")
                 fail_detail = err_text or f"图片未落地：{Path(path).name}"
@@ -2766,17 +2837,10 @@ class VchatGOAdapter(Platform):
                 self.bus.note_out(contact, f"[文件] {Path(path).name}")
                 _clear_send_failure("file", target)
             else:
-                # 2026-12-07：同图片分支。18:45 实测事故——抖音视频解析成功
-                # （61fdbeedb7b94240_lc.mp4 已落盘），发送器 18:45:39 撞
-                # 「主人正在操作键鼠」放弃，18:45:42 只记了
-                # FILE_SEND_FAIL retryable=True，outbox 空 → 打完游戏也没得补。
-                # 这里补查屏幕状态，busy 就把剩余媒体整条落盘暂存，
-                # worker 每 2s 轮询，屏幕空闲后自动续发。
+                # 文件与图片使用相同的忙碌检查，暂存未发送的剩余媒体。
                 state = self._screen_state()
                 if (state.get("busy") or _keyboard_busy()) and self._defer_enabled():
                     await _queue_media_tail("文件", [], files[idx:], voices)
-                    log.info("[adapter] 文件失败且屏幕忙，剩余媒体已暂存 → %s（%s）",
-                             target, state.get("reason"))
                     return
                 obs.inc("sendMediaFail")
                 fail_detail = err_text or f"文件未落地：{Path(path).name}"

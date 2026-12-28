@@ -34,11 +34,12 @@ _LOG_TAGS = ("[wcdb]", "[adapter]", "[weflow]", "[vchatgo]", "[status]", "[wecha
 _GATE_HELP = (
     "微信暂存队列：\n"
     "直接说「发吧」「现在发」「第 3 条别发了」都行，不用记命令。\n"
-    "/wxgate list  查看待发\n"
+    "/wxgate list  查看待发及待核对任务\n"
+    "/wxgate resolve <完整ID> sent|retry|discard  核实已发、未发重试或放弃余下内容\n"
     "/wxgate send <序号|all>  立刻发\n"
     "/wxgate drop <序号|all>  取消\n"
     "/wxgate notify-test  测试掉线通知（发一条样本，看能不能收到）\n"
-    "屏幕空闲时队列会自动发送，不需要确认。"
+    "普通暂存空闲后自动发。待核对项不会自动重发，先查看微信记录。"
 )
 
 
@@ -428,8 +429,9 @@ class VchatGOPlugin(Star):
             if event.get_message_type() != MessageType.FRIEND_MESSAGE:
                 yield event.plain_result("微信暂存确认只走私聊，别在群里发。")
                 return
-        except Exception:  # noqa: BLE001
-            pass
+        except Exception:
+            yield event.plain_result("无法确认私聊来源，暂存操作已取消。")
+            return
         text = _gate_command_text(event)
         if not text or text.casefold() in ("help", "帮助", "?", "？"):
             yield event.plain_result(_GATE_HELP)
@@ -445,6 +447,21 @@ class VchatGOPlugin(Star):
         parts = text.split(None, 1)
         action = parts[0].casefold()
         spec = parts[1].strip() if len(parts) > 1 else ""
+        if action == "resolve":
+            try:
+                platform = str(event.get_platform_id() or "")
+            except Exception:
+                platform = ""
+            if not platform or platform != ad._qq_platform_id():
+                yield event.plain_result("请在配置的 QQ 机器人私聊中核对。")
+                return
+            fields = spec.split()
+            if len(fields) != 2:
+                yield event.plain_result("用法：/wxgate resolve <完整ID> sent|retry|discard")
+                return
+            _, reply = await ad.deferred_resolve(fields[0], fields[1].casefold())
+            yield event.plain_result(reply)
+            return
         if action in ("list", "列表", "pending", "待发", "status", "状态"):
             yield event.plain_result(await ad.deferred_list())
             return

@@ -155,6 +155,16 @@ class PostMsgSender:
         self.legacy.set_detailed_logging(enabled)
 
     def send_text(self, contact: str, text: str, can_send=None) -> bool:
+        return bool(self._send_text(contact, text, can_send, queued=False))
+
+    def send_queued(self, kind: str, contact: str, value: str, *args):
+        if kind == "text":
+            return self._send_text(contact, value, *args, queued=True)
+        if kind in ("image", "file"):
+            return self._media(contact, value, "图片" if kind == "image" else "文件", queued=True)
+        return self.send_voice(contact, value, *args)
+
+    def _send_text(self, contact: str, text: str, can_send=None, *, queued: bool) -> bool | None:
         # 2026-11-29：文本改走 keep-window 单窗发送器（按 session_item_* 行
         # 点击 + current_chat_name_label 校验），避免搜索框坐标点击命中偏了
         # 把字打到别的会话。
@@ -190,6 +200,7 @@ class PostMsgSender:
         self._wcdb_stamp_before = _wcdb_wal_stamp(
             self._wcdb_root, self._wcdb_account)
         for attempt in (1, 2):
+            submitted = False
             try:
                 self._hwnd()
                 if can_send and not can_send():
@@ -201,23 +212,28 @@ class PostMsgSender:
                 self._pause(0.3, 0.8)
                 if can_send and not can_send():
                     return False
+                submitted = True
                 self._key(VK_RETURN, 0x1C)
                 # 2026-12-08 10:30：投递 ≠ 送达。回读微信消息库 WAL，
                 # 没写库就明确失败，不再让上层把没说过的话记成 self 历史。
                 before = self._wcdb_stamp_before
                 time.sleep(0.9)
                 after = _wcdb_wal_stamp(self._wcdb_root, self._wcdb_account)
+                if queued and before and not after:
+                    return None  # 已按回车，复查时数据源不可用
                 if before and after and after <= before:
                     # WAL mtime 只是弱判据：入站消息也会改它。这里只说"未能确认"，
                     # 不再断言具体原因（Esc / 未激活都只是猜测，别写进日志当结论）。
                     log.error("[POSTMSG✗ 未能确认落地] 文本 → %s：投递后微信消息库 WAL 无变化"
                               "（可能是 Qt 丢弃了投递，也可能只是判据不够，返回 False 不记账）", contact)
-                    return False
+                    return None if queued else False
                 if not before:
                     log.warning("[POSTMSG] 未配置 db_root/my_wxid，跳过落地校验 → %s", contact)
                 log.info("[POSTMSG✓] 文本 → %s（无焦点，无剪贴板，UIA 回退，WAL 已确认）", contact)
                 return True
             except WindowLost:
+                if queued and submitted:
+                    return None
                 log.warning("[POSTMSG] 微信窗口不可用（第 %d 次），重找", attempt)
                 time.sleep(1.5)
         log.error("[POSTMSG✗] 文本发送失败 → %s", contact)
@@ -340,7 +356,7 @@ class PostMsgSender:
         return send_voice_via(self, contact, mp3_path, channel, borrow,
                               device_key, can_send, tag="POSTMSG")
 
-    def _media(self, contact: str, path: str, label: str) -> bool:
+    def _media(self, contact: str, path: str, label: str, *, queued=False) -> bool | None:
         if not self.media_clipboard_fallback:
             log.warning("[POSTMSG] media_clipboard_fallback=false，跳过 %s → %s", label, contact)
             return False
@@ -358,6 +374,8 @@ class PostMsgSender:
         sender = self.media_sender or self.legacy
         # 2026-12-08：单窗发送器在「主人在用键鼠」时抛 ScreenBusy，
         # 这里必须原样透传（别 catch 成 False），adapter 才能暂存续发。
+        if queued and callable(getattr(type(sender), "send_queued", None)):
+            return sender.send_queued("image" if label == "图片" else "file", contact, path)
         if label == "图片":
             return sender.send_image(contact, path)
         return sender.send_file(contact, path)
