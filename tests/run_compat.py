@@ -67,6 +67,8 @@ def offline_modules(tmp):
     stub("vchatgo.sender.uia_sender")
     stub("vchatgo.sender.postmsg_sender", ScreenBusy=ScreenBusy)
     stub("vchatgo.sender.uia_native", FORCE_FULLSCREEN=FORCE)
+    load("vchatgo.sender.uia_lock")
+    load("vchatgo.sender.wechat_controls")
     load("vchatgo.outbox")
     store = load("vchatgo.sender.fullscreen_outbox")
     adapter = load("vchatgo.adapter")
@@ -669,6 +671,18 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(self.a._outbox_storage_error)
         self.bot.send_text.assert_called_once()
 
+    async def test_tool_selects_by_content_after_unknown(self):
+        first = await self.queue("first")
+        first.update(status="unknown", inflight_part="text")
+        second = await self.queue("second")
+        gate = object.__new__(plugin.VchatGOPlugin)
+        gate._gate_owner_ok = Mock(return_value=(True, ""))
+        with patch.object(adapter, "_CURRENT_ADAPTER", self.a):
+            replies = [m async for m in gate.llm_wechat_outbox(Mock(), "drop", "second")]
+        self.assertTrue(replies)
+        self.assertEqual(self.a._outbox_items, [first])
+        self.assertNotEqual(first["id"], second["id"])
+
     async def test_wxgate_review_only_owner_private_on_configured_platform(self):
         ad = self.a
         ad._owner_qq = lambda: "owner"
@@ -952,6 +966,84 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         item = await self.queue("persist")
         self.assertEqual(self.a._outbox_store.load(), [item])
         self.assertEqual(self.a._outbox_pick({"busy": False}), item)
+
+
+class OutboxRuleTests(unittest.TestCase):
+    def test_selection_preserves_visible_numbers(self):
+        items = [dict(id="a", status="unknown"), dict(id="b", status="pending")]
+        self.assertEqual(adapter.outbox.select(items, "第1条"), [])
+        self.assertEqual(adapter.outbox.select(items, "第2条"), [items[1]])
+        self.assertEqual(adapter.outbox.select(items, "all"), [items[1]])
+
+    def test_expiry_uses_last_resume(self):
+        item = dict(status="pending", created=1, resumed_at=9)
+        self.assertFalse(adapter.outbox.expired(item, now=10, ttl=1))
+        self.assertTrue(adapter.outbox.expired(item, now=11, ttl=1))
+        item["status"] = "unknown"
+        self.assertFalse(adapter.outbox.expired(item, now=99, ttl=1))
+
+    def test_retry_boundary(self):
+        plan = adapter.outbox.retry_plan
+        item = dict(attempts=3, approved=True)
+        self.assertIsNone(plan(item, "failed"))
+        busy = plan(item, "SCREEN_BUSY test")
+        self.assertEqual((busy.delay, busy.attempts, busy.notify), (2, 2, False))
+        self.assertIsNone(plan(dict(attempts=1), "MEDIA_MISSING file"))
+        self.assertEqual(plan(dict(attempts=1), "failed").delay, 5)
+        with self.assertRaises(ValueError):
+            plan(dict(status="unknown"), "failed")
+
+    def test_pick_at_deadline(self):
+        item = dict(status="approved", retry_after=10)
+        self.assertIsNone(adapter.outbox.pick([item], busy=True, now=9))
+        self.assertIs(adapter.outbox.pick([item], busy=True, now=10), item)
+
+
+class ClientContractTests(unittest.TestCase):
+    def setUp(self):
+        self.sender = object.__new__(window.SingleWindowSender)
+        self.nodes = []
+        self.auto = NS(ControlFromHandle=lambda h: h,
+                       WalkControl=lambda root, maxDepth: ((c, 1) for c in self.nodes))
+        self.sender._uia = lambda: self.auto
+        self.sender._title = lambda hwnd: "fallback (7)"
+
+    def test_session_rows_do_not_include_search_results(self):
+        row = NS(AutomationId="session_item_team (12)")
+        self.nodes = [NS(AutomationId="search_item_team"), object(), row]
+        self.assertEqual(self.sender._session_rows(1), [(row, "team (12)")])
+        self.assertEqual(self.sender._session_names(1), ["team"])
+
+    def test_label_and_fallback(self):
+        self.assertEqual(self.sender._label(1), "fallback")
+        self.nodes = [object(), NS(AutomationId="chat.current_chat_name_label", Name="team (2)")]
+        self.assertEqual(self.sender._label(1), "team")
+
+    def test_controls_require_exact_ids_and_refresh(self):
+        self.nodes = [NS(AutomationId="preview_chat_input_field"), object()]
+        self.assertEqual(self.sender._controls(1), (None, None))
+        inp, msgs = NS(AutomationId="chat_input_field"), NS(AutomationId="chat_message_list")
+        self.nodes = [inp, msgs]
+        self.assertEqual(self.sender._controls(1), (inp, msgs))
+        self.nodes = []
+        self.assertEqual(self.sender._controls(1), (None, None))
+
+    def test_message_list_requires_type_and_name(self):
+        msgs = NS(ControlTypeName="ListControl", Name="消息")
+        self.nodes = [NS(ControlTypeName="ButtonControl", Name="消息"), msgs]
+        self.assertEqual(self.sender._message_root(1), (1, msgs))
+
+    def test_empty_root(self):
+        self.assertEqual(self.sender._controls(None), (None, None))
+        self.assertEqual(self.sender._session_rows(None), [])
+        self.assertEqual(self.sender._message_root(None), (None, None))
+
+    def test_search_overlay_is_not_ready(self):
+        with patch.dict(sys.modules, {"uiautomation": self.auto}):
+            self.nodes = [NS(AutomationId="search_list")]
+            self.assertFalse(self.sender._has_real_uia_controls([1]))
+            self.nodes.append(NS(AutomationId="chat_input_field"))
+            self.assertTrue(self.sender._has_real_uia_controls([1]))
 
 
 class SenderTests(unittest.TestCase):

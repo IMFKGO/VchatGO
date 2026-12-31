@@ -19,9 +19,13 @@ python -I -B -S tests/test_media_fail_defer.py
 - 审计钩子拒绝常见的子进程、外部连接、动态库加载和临时目录外写操作。Windows asyncio 创建内部唤醒通道时允许标准库本地 socketpair。钩子仅用于防误操作，不构成通用安全沙箱。
 - 不需要安装 AstrBot，也不需要复制生产配置、登录资料、真实媒体或队列。不要将运行目录的 data、state 或 plugin_data 加入仓库。
 
+## v0.2.7 回归范围
+
+共 89 项行为测试和 14 项源码检查。新增用例检查搜索浮层与真实会话行的区别、窗口标题回退、控件重绘、消息列表类型、空控件树、任务序号、过期与重试边界、自然语言取消。模拟控件只验证已知结构，微信改版后仍需真机核验。
+
 ## v0.2.6 回归范围
 
-当前包含 78 项行为测试和 14 项源码检查。新增场景覆盖补发统计、图文部分失败、异常队列回执、单窗发送后禁止二次投递，以及平台退出和消息循环并发清理。
+该版本包含 78 项行为测试和 14 项源码检查。新增场景覆盖补发统计、图文部分失败、异常队列回执、单窗发送后禁止二次投递，以及平台退出和消息循环并发清理。
 
 调用 `send_media` 的外部调度器应先检查 `unknown`、`deferred` 和 `sent`。收到 `unknown=true` 或只有部分成功时，先核对结果，不要重投整个请求。`deferred=true` 表示已经交给队列，保存返回的 `id` 便于追踪。HTTP 超时也不能证明微信没有收到请求。
 
@@ -82,7 +86,7 @@ python -I -B -S tests/test_media_fail_defer.py
 ### 升级和回滚
 
 1. 正式替换前暂停新任务，等当前发送结束。备份原插件代码和同一时刻的 fullscreen-outbox.json、fullscreen-outbox-media。运行数据、配置和日志不要提交到 Git。
-2. 整套替换 main.py、vchatgo/adapter.py、vchatgo/outbox.py、sender 下的 fullscreen_outbox.py、single_window.py、postmsg_sender.py。只替换 adapter.py 会缺少依赖。
+2. 整套替换 main.py、vchatgo/adapter.py、vchatgo/outbox.py、sender 下的 wechat_controls.py、fullscreen_outbox.py、single_window.py、postmsg_sender.py。只替换 adapter.py 会缺少依赖。
 3. 升级后先检查待核对清单及 OUTBOX_STORAGE_ERROR。使用专用测试会话验证正常文本、全屏暂存、QQ 私聊、文件、语音和窗口恢复，确认后再恢复日常流量。
 4. 回滚前停止新任务并保存当前状态。旧版不能正确处理 unknown，遇到 sending 还会重新入队。先核对未决项及升级后已发进度，不能直接恢复旧快照重放。确认无待发任务时可在空队列上回滚整套代码。
 

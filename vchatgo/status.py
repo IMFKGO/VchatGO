@@ -21,7 +21,7 @@ from pathlib import Path
 
 from astrbot.api import logger as log
 
-PLUGIN_VERSION = "0.2.6"
+PLUGIN_VERSION = "0.2.7"
 
 
 class StatusBus:

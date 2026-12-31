@@ -1115,31 +1115,13 @@ class VchatGOAdapter(Platform):
         await asyncio.to_thread(self._outbox_store.cleanup, item_id)
 
     def _outbox_pick(self, state: dict) -> dict | None:
-        now = time.time()
-        busy = bool(state.get("busy"))
-        for item in self._outbox_items:
-            status = str(item.get("status") or "pending")
-            if status not in ("pending", "approved"):
-                continue
-            try:
-                retry_after = float(item.get("retry_after") or 0)
-            except (TypeError, ValueError):
-                retry_after = 0
-            if retry_after > now:
-                continue
-            # 普通暂存必须等屏幕空；QQ 已确认的 approved 可以立刻发（主人已授权借前台）。
-            if busy and status != "approved":
-                continue
-            return item
-        return None
+        return outbox.pick(self._outbox_items, busy=bool(state.get("busy")), now=time.time())
 
     async def _outbox_expire(self) -> None:
         ttl = self._defer_max_sec()
         now = time.time()
         async with self._outbox_lock:
-            expired = [i for i in self._outbox_items
-                       if i.get("status") in ("pending", "approved", "failed")
-                       and now - float(i.get("resumed_at") or i.get("created") or now) > ttl]
+            expired = [i for i in self._outbox_items if outbox.expired(i, now=now, ttl=ttl)]
             if not expired:
                 return
             self._outbox_items[:] = [i for i in self._outbox_items if i not in expired]
@@ -1212,33 +1194,17 @@ class VchatGOAdapter(Platform):
                     await self._outbox_remove(item.get("id") or "")
                     log.info("[fullscreen-outbox] 发送成功 %s", item.get("id"))
                     continue
-                # 失败：全屏导致就继续等；其他错误最多重试 3 次。
-                retryable = err.startswith("SCREEN_BUSY ")
-                attempts = max(0, int(item.get("attempts") or 0) - int(retryable))
-                # 2026-12-12：主人已在 QQ 里显式批准（approved）的条目，重试时
-                # **保留授权**。原先这里无条件 approved=False，一次失败就把主人的
-                # 「现在发」作废，之后每轮被键鼠闸静默 continue，主人只看到
-                # 「已确认」却永远收不到消息。授权不因失败而失效。
-                was_approved = bool(item.get("approved")) or str(item.get("status")) == "approved"
-                # 缺件不会因重试恢复，直接进入现有 failed 列表供人工处理。
-                if not err.startswith("MEDIA_MISSING ") and (retryable or attempts < 3):
-                    # 2026-12-05 20:30 主人实测：首轮失败静默 7 分钟（20:30→20:37），
-                    # 直到第 3 次失败才发 QQ 提示，主人完全不知道任务没发出去。
-                    # 首轮非全屏失败（如"打不开会话"）立刻提示一次，后面重试照常。
-                    if attempts <= 1 and not retryable:
+                plan = outbox.retry_plan(item, err)
+                if plan is not None:
+                    if plan.notify:
                         await self._notify_queue(
                             f"{item.get('id')} 首次发送失败：{str(err)[:80]}（正在重试）",
                             force=True)
-                    # 2026-12-12：重试间隔 10s/120s 太慢，主人要求「1 分钟内发完」。
-                    # 已授权的条目压缩到 2s，普通暂存 5s；连续失败仍退到 30s 防打转。
-                    _gap = 2 if was_approved else 5
-                    if attempts >= 3:
-                        _gap = 30
                     await self._outbox_set(item,
-                                          status="approved" if was_approved else "pending",
-                                          approved=was_approved, attempts=attempts,
+                                          status="approved" if plan.approved else "pending",
+                                          approved=plan.approved, attempts=plan.attempts,
                                           last_error=str(err)[:300],
-                                          retry_after=time.time() + _gap)
+                                          retry_after=time.time() + plan.delay)
                 else:
                     await self._outbox_set(item, status="failed", approved=False,
                                            last_error=str(err)[:300])
@@ -1372,7 +1338,7 @@ class VchatGOAdapter(Platform):
             return self._outbox_storage_error
         async with self._outbox_lock:
             items = list(self._outbox_items)
-        active = [i for i in items if str(i.get("status")) in ("pending", "approved", "sending", "failed", "unknown")]
+        active = [i for i in items if i.get("status") in outbox.VISIBLE]
         if not active:
             return "微信暂存队列为空。"
         state = self._screen_state()
@@ -1392,21 +1358,8 @@ class VchatGOAdapter(Platform):
         return "\n".join(lines)
 
     def _active_outbox(self) -> list[dict]:
-        return [i for i in self._outbox_items
-                if str(i.get("status")) in ("pending", "approved", "sending", "failed", "unknown")]
-
-    def _select_outbox(self, spec: str) -> list[dict]:
-        spec = str(spec or "").strip()
-        if spec.casefold() in ("all", "全部", "*"):
-            return [i for i in self._outbox_items if str(i.get("status")) in ("pending", "approved", "failed")]
-        # 2026-12-13：清单改成人看的序号，选择也认序号（「发第 3 条」）。
-        # ID 仍保留向后兼容，/wxgate send wxg-... 照用。
-        m = re.search(r"(?:第)?\s*(\d+)\s*(?:条|个)?", spec)
-        if m and re.fullmatch(r"(?:第)?\s*\d+\s*(?:条|个)?", spec):
-            active = self._active_outbox()
-            n = int(m.group(1))
-            return [active[n - 1]] if 1 <= n <= len(active) else []
-        return [i for i in self._outbox_items if str(i.get("id")) == spec]
+        # 主插件的自然语言队列工具也按这份清单选择任务。
+        return [item for item in self._outbox_items if item.get("status") in outbox.VISIBLE]
 
     async def deferred_resolve(self, item_id: str, decision: str) -> tuple[bool, str]:
         """只供主人核对单条完整 ID，普通批准和 LLM 批量操作均不能代替。"""
@@ -1436,8 +1389,7 @@ class VchatGOAdapter(Platform):
         async with self._outbox_lock:
             if getattr(self, "_outbox_storage_error", ""):
                 return False, self._outbox_storage_error
-            hits = [i for i in self._select_outbox(spec)
-                    if i.get("status") in ("pending", "approved", "failed")]
+            hits = outbox.select(self._outbox_items, spec)
             if not hits:
                 return False, f"没找到暂存消息：{spec or '(空)'}"
             for item in hits:
@@ -1452,8 +1404,7 @@ class VchatGOAdapter(Platform):
         async with self._outbox_lock:
             if getattr(self, "_outbox_storage_error", ""):
                 return False, self._outbox_storage_error
-            hits = [i for i in self._select_outbox(spec)
-                    if i.get("status") in ("pending", "approved", "failed")]
+            hits = outbox.select(self._outbox_items, spec)
             if not hits:
                 return False, f"没找到暂存消息：{spec or '(空)'}"
             ids = {str(i.get("id")) for i in hits}

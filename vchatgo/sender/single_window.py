@@ -29,6 +29,8 @@ import time
 
 from astrbot.api import logger as log
 
+from . import wechat_controls as controls
+
 # UIA 的 BoundingRectangle 与 SetCursorPos 必须是同一套坐标系。宿主 AstrBot
 # 若未声明 DPI 感知，150% 缩放下 UIA 返回逻辑坐标（900 宽的窗只报 600），
 # 点击会落到 2/3 的位置——19:33/19:36/19:38 三次"点了行打不开会话"就是这个。
@@ -373,22 +375,10 @@ class SingleWindowSender:
 
     def _session_names(self, hwnd: int) -> list[str]:
         """主窗会话列表里的名字（只读 UIA，不点击）。"""
-        out: list[str] = []
         try:
-            auto = self._uia()
-            root = auto.ControlFromHandle(hwnd)
-            if root is None:
-                return out
-            for c, _ in auto.WalkControl(root, maxDepth=40):
-                try:
-                    aid = c.AutomationId or ""
-                    if aid.startswith("session_item_"):
-                        out.append(_norm(aid[len("session_item_"):]))
-                except Exception:  # noqa: BLE001
-                    continue
-        except Exception:  # noqa: BLE001
-            pass
-        return out
+            return controls.session_names(self._uia(), hwnd, _norm)
+        except Exception:
+            return []
 
     def main_hwnd(self) -> int:
         """认机器人那个主窗。
@@ -500,23 +490,7 @@ class SingleWindowSender:
     def _has_real_uia_controls(self, candidates: list[int]) -> bool:
         """只认会话行/输入框；search_list 不算物化，避免把搜索浮层缓存成 ready。"""
         import uiautomation as auto
-        for cand in candidates:
-            if not cand:
-                continue
-            try:
-                root = auto.ControlFromHandle(cand)
-            except Exception:  # noqa: BLE001
-                root = None
-            if root is None:
-                continue
-            try:
-                for c, _depth in auto.WalkControl(root, maxDepth=40):
-                    aid = c.AutomationId or ""
-                    if aid.startswith("session_item_") or aid == "chat_input_field":
-                        return True
-            except Exception:  # noqa: BLE001
-                continue
-        return False
+        return controls.any_ready(auto, candidates)
 
     def _prime_uia_accessibility(self, hwnd: int) -> bool:
         """UIA 树为空时，用真实鼠标点击搜索框并点搜索结果把它“唤醒”。
@@ -628,15 +602,8 @@ class SingleWindowSender:
             search_open = False
             deadline = time.time() + 1.2
             while time.time() < deadline:
-                root = auto.ControlFromHandle(hwnd)
-                if root is not None:
-                    for c, _depth in auto.WalkControl(root, maxDepth=40):
-                        aid = c.AutomationId or ""
-                        if aid.startswith("session_item_") or aid == "chat_input_field":
-                            found = True
-                            break
-                        if aid == "search_list":
-                            search_open = True
+                found, overlay = controls.readiness(auto, hwnd)
+                search_open = search_open or overlay
                 if found:
                     break
                 time.sleep(0.15)
@@ -675,14 +642,7 @@ class SingleWindowSender:
                     if clipboard_touched and win32gui.GetForegroundWindow() == hwnd:
                         auto.SendKeys("^v")
                         time.sleep(0.7)
-                        target = None
-                        root = auto.ControlFromHandle(hwnd)
-                        if root is not None:
-                            for c, _depth in auto.WalkControl(root, maxDepth=40):
-                                aid = c.AutomationId or ""
-                                if aid.startswith("search_item_") and query in (c.Name or ""):
-                                    target = c
-                                    break
+                        target = controls.search_result(auto, hwnd, query)
                         if target is not None:
                             try:
                                 target.Click()
@@ -810,18 +770,9 @@ class SingleWindowSender:
                                 candidates.append(w)
                     except Exception:  # noqa: BLE001
                         pass
-                    for cand in candidates:
-                        root = auto.ControlFromHandle(cand)
-                        if root is None:
-                            continue
-                        for c, _depth in auto.WalkControl(root, maxDepth=40):
-                            aid = c.AutomationId or ""
-                            if aid.startswith("session_item_") or aid == "chat_input_field":
-                                self._uia_ready = True
-                                self._uia_ready_at = time.time()
-                                break
-                        if self._uia_ready:
-                            break
+                    if controls.any_ready(auto, candidates):
+                        self._uia_ready = True
+                        self._uia_ready_at = time.time()
                 except Exception:  # noqa: BLE001
                     pass
                 if self._uia_ready:
@@ -864,18 +815,11 @@ class SingleWindowSender:
         return False
 
     def _label(self, hwnd: int) -> str:
-        """会话名：优先 UIA 的 current_chat_name_label，退化用窗口标题。"""
         try:
-            auto = self._uia()
-            root = auto.ControlFromHandle(hwnd)
-            if root is not None:
-                for c, _ in auto.WalkControl(root, maxDepth=40):
-                    try:
-                        if "current_chat_name_label" in (c.AutomationId or ""):
-                            return _norm(c.Name)
-                    except Exception:  # noqa: BLE001
-                        continue
-        except Exception:  # noqa: BLE001
+            label = controls.chat_label(self._uia(), hwnd)
+            if label is not None:
+                return _norm(label)
+        except Exception:
             pass
         return _norm(self._title(hwnd))
 
@@ -894,21 +838,7 @@ class SingleWindowSender:
         """
         from .uia_lock import uia_guard
         with uia_guard("_controls"):
-            auto = self._uia()
-            root = auto.ControlFromHandle(hwnd)
-            inp = msgs = None
-            if root is None:
-                return None, None
-            for c, _ in auto.WalkControl(root, maxDepth=40):
-                try:
-                    aid = c.AutomationId or ""
-                    if aid == "chat_input_field":
-                        inp = c
-                    elif aid == "chat_message_list":
-                        msgs = c
-                except Exception:  # noqa: BLE001
-                    continue
-            return inp, msgs
+            return controls.chat_pair(self._uia(), hwnd)
 
     def _controls_retry(self, hwnd: int, tries: int = 3):
         """取输入框/消息列表；树塌了（gate 租约到期）就现场自愈再取。
@@ -1308,19 +1238,7 @@ class SingleWindowSender:
 
     def _session_rows(self, main: int) -> list:
         """读取当前已物化的会话行（只读，不点击）。"""
-        auto = self._uia()
-        root = auto.ControlFromHandle(main)
-        if root is None:
-            return []
-        rows = []
-        for c, _ in auto.WalkControl(root, maxDepth=40):
-            try:
-                aid = c.AutomationId or ""
-                if aid.startswith("session_item_"):
-                    rows.append((c, aid[len("session_item_"):]))
-            except Exception:  # noqa: BLE001
-                continue
-        return rows
+        return controls.session_rows(self._uia(), main)
 
     def _session_point(self, main: int, require_list: bool = False):
         """会话列表内部的屏幕坐标；找不到列表时按左栏估算。
@@ -1332,14 +1250,7 @@ class SingleWindowSender:
             root = auto.ControlFromHandle(main)
             if root is None:
                 return None
-            box = None
-            for c, _ in auto.WalkControl(root, maxDepth=40):
-                try:
-                    if (c.AutomationId or "") == "session_list":
-                        box = c
-                        break
-                except Exception:  # noqa: BLE001
-                    continue
+            box = controls.first_by_id(auto, root, controls.SESSION_LIST)
             wl, wt, wr, wb = self._rect(main)
             if box is not None:
                 rc = box.BoundingRectangle
@@ -1801,18 +1712,7 @@ class SingleWindowSender:
     # ── 消息操作：撤回 / 拍一拍（2026-11-28 新增）──────────────────────────
     def _message_root(self, hw: int):
         """取聊天窗的 UIA root 和消息列表（Qt 的 rect 会缓存，必须现取）。"""
-        auto = self._uia()
-        root = auto.ControlFromHandle(hw)
-        msgs = None
-        if root is not None:
-            for c, _ in auto.WalkControl(root, maxDepth=30):
-                try:
-                    if c.ControlTypeName == "ListControl" and (c.Name or "") == "消息":
-                        msgs = c
-                        break
-                except Exception:  # noqa: BLE001
-                    continue
-        return root, msgs
+        return controls.message_root(self._uia(), hw)
 
     def _real_right_click(self, hw: int, x: int, y: int) -> None:
         """真实鼠标右键（AstrBot 与微信同桌面时可用）。
