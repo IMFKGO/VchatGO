@@ -645,7 +645,7 @@ class VchatGOAdapter(Platform):
         """启动 UIA 树自愈巡检 + 掉线监控。
 
         两件事：
-          1. **树自愈**：gate 租约到期导致控件树塌成空壳 → 自动 wake 恢复。
+          1. **树自愈**：控件树不可用时尝试恢复，反复失效时改为按需恢复。
              这是运行时自愈，跟微信进程在不在无关。
           2. **掉线通知**：机器人微信进程/登录态没了 → 通过 QQ 告知主人。
              进程启动受「会话回收」限制（agent 派生的进程随对话结束被杀），
@@ -786,11 +786,7 @@ class VchatGOAdapter(Platform):
             return False
 
     def _start_watchdog(self) -> None:
-        # 2026-12-15：UIA 树自愈巡检。与「启动微信进程」无关——这里只管
-        # 树塌了（Qt accessibility gate 租约到期）就自动 wake 恢复。
-        # 实测：树塌时 2 节点/0 aid → wake 后 167 节点/50 aid/5 会话行，
-        # 一轮 0.76 秒恢复。租约 12~16 秒（无读屏标志）/26~34 秒（有），
-        # 所以巡检间隔取 5 秒，保证任何时刻树的新鲜度都够覆盖 16 秒的发送流程。
+        # 巡检只处理空闲状态，实际使用时由发送器校验会话及控件。
         try:
             self._start_tree_healer()
         except Exception:  # noqa: BLE001
@@ -968,14 +964,20 @@ class VchatGOAdapter(Platform):
         if "game-class=" in reason_text:
             cls = reason_text.split("game-class=", 1)[1].split("+", 1)[0]
             reason_text = f"全屏游戏（{cls}）"
-        text = (
-            f"【微信暂存】{reason_text}，{len(items)} 条待发\n"
-            + "\n".join(lines) + more
-            + ("\n待核对项不自动发，请用 /wxgate list 查看。" if
-               any(i.get("status") == "unknown" for i in items)
-               else "\n打完自动发；想现在就发，直接说一声即可。")
-        )
-        # 图片/文件随通知一并发出（最多 4 个），让主人看见内容而不是一串文件名
+        unknown = sum(i.get("status") == "unknown" for i in items)
+        pending = sum(i.get("status") in ("pending", "approved", None) for i in items)
+        failed = sum(i.get("status") == "failed" for i in items)
+        title = "微信发送待核对" if unknown else ("微信发送失败" if failed else "微信暂存")
+        counts = f"{pending} 条待发"
+        if unknown:
+            counts += f"，{unknown} 条待核对"
+        if failed:
+            counts += f"，{failed} 条失败"
+        text = f"【{title}】{reason_text}，{counts}\n" + "\n".join(lines) + more
+        if unknown or failed:
+            text += "\n待核对或失败项不会自动重发，请用 /wxgate list 查看。"
+        elif pending:
+            text += "\n屏幕空闲后自动发送。"
         media_paths = []
         for i in shown:
             for p in (i.get("images") or []) + (i.get("files") or []):
@@ -1146,8 +1148,8 @@ class VchatGOAdapter(Platform):
         await self._notify_queue(f"暂存超过 {int(ttl // 60)} 分钟，已丢弃 {len(expired)} 条")
 
     async def _outbox_loop(self) -> None:
-        log.info("[fullscreen-outbox] worker 启动")
-        if any(i.get("status") == "unknown" for i in self._outbox_items):
+        log.info("[fullscreen-outbox] worker 启动，补发逐条校验会话与回执")
+        if getattr(self._outbox_store, "interrupted", False) and self._outbox_items:
             try:
                 await self._notify_queue("重启后有消息待核对，输入 /wxgate list 查看", force=True)
             except Exception:
@@ -1188,7 +1190,7 @@ class VchatGOAdapter(Platform):
                          state.get("reason"))
                 ok, err = await self._deliver_outbox(item, force=bool(item.get("approved")))
                 if item.get("status") == "unknown":
-                    await self._notify_queue(f"{item['id']} 发送结果待核对，不会重发", force=True)
+                    await self._notify_queue(f"{err}，不会重发", force=True)
                     continue
                 if ok:
                     await self._outbox_remove(item.get("id") or "")
@@ -1232,6 +1234,25 @@ class VchatGOAdapter(Platform):
             except Exception:  # noqa: BLE001
                 log.exception("[fullscreen-outbox] worker 异常")
                 await asyncio.sleep(2)
+
+    async def _text_receipt(self, session: str, text: str, started: float) -> bool:
+        """仅采信同会话、本机机器人、提交开始后有服务端编号的精确文本。"""
+        fetch = getattr(getattr(self, "source", None), "fetch_history", None)
+        bot = self.cfg.get("bot_wxid")
+        if not fetch or not bot or not session:
+            return False
+        expected = re.sub(r"[ \t]*\r?\n[ \t]*", " ", text).strip()
+        try:
+            rows = await fetch(session, 20, timeout=3)
+            return any(
+                row.get("sender") == bot and row.get("content") == expected
+                and int(row.get("ltype") or 0) == 1
+                and int(started) < int(row.get("ts") or 0) <= int(time.time()) + 1
+                and int(row.get("server_id") or 0) != 0 for row in rows
+            )
+        except Exception as exc:
+            log.warning("[outbox] 微信回执查询失败：%s", type(exc).__name__)
+            return False
 
     async def _deliver_outbox(self, item: dict, force: bool = False) -> tuple[bool, str]:
         """依序提交，只跳过已确认的段。未拿到明确结果时等待手工核对。"""
@@ -1290,21 +1311,31 @@ class VchatGOAdapter(Platform):
                 # 先持久化具体段，再调用微信。异常退出时绝不凭时间推断结果。
                 await self._outbox_set(item, status="sending", inflight_part=part.key)
                 try:
+                    started = time.time()
                     ok = await asyncio.to_thread(outbox.submit, sender, part.kind, *args)
                     as_file = part.kind == "voice" and ok == "voice_too_long"
                     if as_file:
                         ok = await asyncio.to_thread(outbox.submit, sender, "file", target, part.value)
-                    if ok is not True and ok is not False:
-                        raise RuntimeError("发送器没有返回明确结果")
+                    error = f"{part.key} 已尝试提交，发送器未确认结果"
                 except ScreenBusy as exc:
                     await self._outbox_set(item, inflight_part="")
                     return False, f"SCREEN_BUSY 全屏中：{exc}"
                 except Exception as exc:
-                    error = f"发送结果不明 {part.key} ({type(exc).__name__})"
-                    await self._outbox_set(item, status="unknown", approved=False, last_error=error)
-                    obs.failure("outbox", "OUTBOX_UNKNOWN", error, trace=tid,
-                                retryable=False, outbox_id=item.get("id"), part=part.key)
-                    return False, error
+                    log.exception("[outbox] 提交异常 id=%s part=%s", item["id"], part.key)
+                    ok = None
+                    error = f"{part.key} 提交异常 ({type(exc).__name__})"
+                if ok is not True and ok is not False:
+                    if part.kind == "text" and account == "bot":
+                        ok = await self._text_receipt(item.get("contact"), part.value, started)
+                        if not ok:
+                            error += "，未查到对应微信回执"
+                        else:
+                            log.info("[outbox] 微信记录已确认 id=%s", item["id"])
+                    if ok is not True:
+                        await self._outbox_set(item, status="unknown", approved=False, last_error=error)
+                        obs.failure("outbox", "OUTBOX_UNKNOWN", error, trace=tid,
+                                    retryable=False, outbox_id=item.get("id"), part=part.key)
+                        return False, error
                 if not ok:
                     await self._outbox_set(item, inflight_part="")
                     return False, f"{part.key} 发送失败"

@@ -48,9 +48,11 @@ class OutboxStore:
     def __init__(self, path: Path, media_dir: Path):
         self.path = Path(path)
         self.media_dir = Path(media_dir)
+        self.interrupted = False
 
     # ── 队列文件 ────────────────────────────────────────────────────────────
     def load(self) -> list[dict]:
+        self.interrupted = False
         try:
             raw = self.path.read_text(encoding="utf-8-sig")
             data = json.loads(raw)
@@ -79,7 +81,10 @@ class OutboxStore:
                     raise ValueError(f"无效队列字段 {field}")
             if not all(isinstance(part, str) for part in item.get("sent_parts", [])):
                 raise ValueError("无效分段记录")
+            previous = item.get("status")
             recover(item)
+            if previous != "unknown" and item.get("status") == "unknown":
+                self.interrupted = True
         return items
 
     def save(self, items: list[dict]) -> None:

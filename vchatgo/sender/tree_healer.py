@@ -1,43 +1,8 @@
 # -*- coding: utf-8 -*-
-"""UIA 树自愈（tree self-healing）。
+"""微信 UIA 可用性检查和按需恢复。
 
-和「启动微信进程」是两件事：
-  * 进程自愈 = 微信进程没了要拉起来（受会话回收限制，做不到，见 uia_native.ensure_bot_wechat）
-  * **树自愈 = 微信进程在，但 Qt accessibility gate 掉了、控件树塌成空壳，需要重新唤醒**
-
-本模块只做后者。
-
-## 实测事实（2026-12-15/16，微信 4.2.1.11）
-
-**正常运行时树是稳定的，不会自己塌。**
-  * 纯读采样 90 秒（不 wake 一次）：全程 167 节点 / 50 AutomationId / 5 会话行，
-    一次没塌。
-  * 历史证据：pid 3716 从 12-14 17:27 一直活到 12-15 19:41，日志里始终是
-    `mmui::MainWindow`，稳定了一天多。
-
-**树塌只发生在特定情形**（这才是自愈要处理的目标）：
-  * 微信进程刚启动，gate 初始为 0 → 需要一次 wake 才物化
-  * 外部反复 SetWindowPos / 最小化 / 远程桌面接管，把 Qt 布局搅坏
-  * 进程处于异常状态（临死、登录切换）
-
-**踩过的坑（必须记住）**：我曾把「wake 后 12~16 秒塌回 2 节点」当成普遍规律，
-写进注释和记忆——那是错的。那组数据是在**我反复 wake + 反复搬窗口**的异常
-环境里测出来的，本身就被我的操作干扰了。主人当场指出「这个结论很吓人，
-显然是错的，因为树断掉并不是常见情况」，重测后证实他是对的。
-
-## 自愈策略
-
-1. **后台巡检**（默认 10 秒）：只在**发现不健康**时才 wake，健康时纯读不打扰。
-   间隔不需要很短——因为树本来就不会自己塌，巡检是兜底而非续租。
-2. **发送前兜底**（`ensure_tree()`）：任何要读控件的地方先调它，
-   不健康就现唤，不依赖巡检是否刚好覆盖。
-
-## 判据（不用假判据）
-
-wechatauto 的 `_mmui_present` 只看根 ClassName 是否以 `mmui::` 开头，
-**空树也报「已物化」**（代码里 2026-11-28 注释已记录这个坑）。
-本模块的判据是**真实控件**：出现 `session_item_*` / `session_list` /
-`chat_input_field` 任一，才算树健康。
+不同版本和桌面环境的控件树寿命不同。巡检连续恢复两次仍不能保持时，
+空闲期只采样，实际操作重新检查并恢复。掉线检测独立运行。
 """
 from __future__ import annotations
 
@@ -53,7 +18,7 @@ from astrbot.api import logger as log
 
 # ── 健康判据用的 AutomationId 前缀/精确值 ─────────────────────────────
 _SESSION_PREFIX = "session_item_"
-_HEALTHY_AIDS = {"session_list", "chat_input_field", "chat_message_list"}
+
 
 
 def _uia():
@@ -105,12 +70,11 @@ def tree_stats(hwnd: int, max_depth: int = 30) -> dict:
                 aids += 1
                 if aid.startswith(_SESSION_PREFIX):
                     sessions += 1
-                elif aid in _HEALTHY_AIDS:
-                    if aid == "chat_input_field":
-                        has_input = True
+                elif aid == "chat_input_field":
+                    has_input = True
             out.update(nodes=nodes, aids=aids, sessions=sessions,
                        has_input=has_input,
-                       healthy=bool(sessions or has_input or aids >= 3))
+                       healthy=bool(sessions or has_input))
         except Exception:  # noqa: BLE001 树在塌的瞬间读会抛，当不健康处理
             pass
     return out
@@ -121,15 +85,7 @@ def is_tree_healthy(hwnd: int) -> bool:
 
 
 def screen_reader_flag() -> bool:
-    """只读查询系统「屏幕阅读器」标志，**不修改**。
-
-    2026-12-17：原 `ensure_screen_reader_flag(enable=True)` 会去开这个全局标志，
-    用来「延长 gate 租约」。那个租约理论已被证伪（见模块 docstring），
-    实测不开标志也能正常唤醒（第 1 轮恢复，0.41 秒）。
-
-    这个标志是全局的：开着会让 PowerShell 禁用 PSReadLine、其他程序也去建
-    无障碍树。所以现在只保留查询能力（诊断用），绝不主动改它。
-    """
+    """只读查询系统读屏标志，不修改全局辅助功能设置。"""
     SPI_GETSCREENREADER = 0x0046
     try:
         cur = wt.BOOL()
@@ -200,15 +156,13 @@ def reset_gate(hwnd: int, value: int = 0) -> bool:
 
 
 def ensure_tree(hwnd: int, tries: int = 3, verbose: bool = False) -> bool:
-    """确保树健康；塌了就 wake 重试。返回最终是否健康。
+    """串行检查并恢复，等待锁期间其他线程已恢复时不再重复唤醒。"""
+    from .uia_lock import uia_guard
+    with uia_guard("ensure_tree"):
+        return _ensure_tree_locked(hwnd, tries, verbose)
 
-    这是**发送前必须调**的兜底：不依赖后台巡检是否刚好覆盖到这一刻。
-    每轮：开读屏标志 → wake → 等 provider 生效 → 按真实控件重新采样。
 
-    注：开读屏标志不是为了「续租」（租约那套结论 2026-12-16 已被证伪，
-    树正常时不会自己塌），而是因为**进程冷启动时 gate 初始为 0**，
-    某些版本还要系统辅助功能标志才会物化 provider。代价很小，留着更稳。
-    """
+def _ensure_tree_locked(hwnd, tries, verbose):
     if not hwnd:
         return False
     st = tree_stats(hwnd)
@@ -239,15 +193,7 @@ def ensure_tree(hwnd: int, tries: int = 3, verbose: bool = False) -> bool:
 
 
 class TreeHealer:
-    """后台巡检：树塌就自动 wake。
-
-    线程模型：单线程 + Event 停止信号，与 AstrBot 的 asyncio 解耦（这里用同步
-    time.sleep，因为 uiautomation 是 COM 单线程套间，跨线程调用本来就麻烦，
-    单独线程持有自己的 COM 环境最稳）。
-
-    巡检间隔默认 10 秒：树正常运行时不会自己塌（实测 90 秒纯读不塌），
-    巡检只是兜底，不需要高频。健康时纯读不 wake，不打扰微信。
-    """
+    """在同一窗口反复丢失控件时退回按需恢复，稳定后恢复正常巡检。"""
 
     def __init__(self, hwnd_provider, interval: float = 10.0,
                  enabled: bool = True):
@@ -260,6 +206,10 @@ class TreeHealer:
         self._stop = threading.Event()
         self._thread: Optional[threading.Thread] = None
         self._last_healthy = True
+        self._hwnd = 0
+        self._consecutive_heals = 0
+        self._healthy_samples = 0
+        self._on_demand = False
         self.heal_count = 0
         self.last_heal_at = 0.0
         self.last_error = ""
@@ -306,22 +256,40 @@ class TreeHealer:
             hwnd = int(self._hwnd_provider() or 0)
         except Exception:  # noqa: BLE001
             return
+        if hwnd != self._hwnd:
+            self._hwnd = hwnd
+            self._consecutive_heals = self._healthy_samples = 0
+            self._on_demand = False
+            self._last_healthy = True
         if not hwnd:
             # 没有机器人窗口：不是树的问题（进程没起/没登录），交给掉线告警
             return
         st = tree_stats(hwnd)
         if st["healthy"]:
-            if not self._last_healthy:
+            self._healthy_samples += 1
+            if self._healthy_samples >= 3:
+                self._consecutive_heals = 0
+                if self._on_demand:
+                    self._on_demand = False
+                    log.info("[tree-heal] 连续三次采样正常，恢复常规巡检")
+            if not self._last_healthy and not self._on_demand:
                 log.info("[tree-heal] 树恢复健康（节点=%d aid=%d 会话=%d）",
                          st["nodes"], st["aids"], st["sessions"])
             self._last_healthy = True
             return
-        # 树塌了 → 自愈
+        self._healthy_samples = 0
+        if self._consecutive_heals >= 2:
+            if not self._on_demand:
+                log.info("[tree-heal] 反复丢失控件，空闲时只读，操作时按需恢复")
+                self._on_demand = True
+            self._last_healthy = False
+            return
         if self._last_healthy:
             log.warning("[tree-heal] 检测到树塌陷（节点=%s class=%s），开始自愈",
                         st["nodes"], st["class"])
         ok = ensure_tree(hwnd, tries=2)
         if ok:
+            self._consecutive_heals += 1
             self.heal_count += 1
             self.last_heal_at = time.time()
             self._last_healthy = True
@@ -336,6 +304,7 @@ class TreeHealer:
             "interval": self.interval,
             "alive": bool(self._thread and self._thread.is_alive()),
             "healCount": self.heal_count,
+            "onDemand": self._on_demand,
             "lastHealAt": self.last_heal_at,
             "lastError": self.last_error,
         }

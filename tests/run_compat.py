@@ -101,6 +101,8 @@ def offline_modules(tmp):
     ctypes.wintypes = Mock()
     with patch.dict(sys.modules, {"ctypes": ctypes, "ctypes.wintypes": ctypes.wintypes}):
         postmsg = load("vchatgo.sender.postmsg_sender")
+        healer = load("vchatgo.sender.tree_healer")
+    sys.modules["vchatgo.sender.tree_healer"] = healer
     postmsg.ScreenBusy = ScreenBusy
 
 
@@ -128,6 +130,75 @@ def restrict_io(tmp):
             if not Path(os.fsdecode(path)).resolve().is_relative_to(tmp):
                 raise PermissionError(f"outside test directory: {path}")
     sys.addaudithook(guard)
+
+
+class TreeStabilityTests(unittest.TestCase):
+    def setUp(self):
+        self.heal = sys.modules["vchatgo.sender.tree_healer"]
+        self.worker = self.heal.TreeHealer(lambda: 1)
+        self.empty = dict(healthy=False, nodes=2, aids=0, sessions=0, **{"class": "Qt"})
+
+    def test_recurring_loss_switches_to_demand_until_window_changes(self):
+        with patch.object(self.heal, "tree_stats", return_value=self.empty), \
+                patch.object(self.heal, "ensure_tree", return_value=True) as wake:
+            for _ in range(12):
+                self.worker._tick()
+            self.assertEqual(wake.call_count, 2)
+            self.assertTrue(self.worker.snapshot()["onDemand"])
+            self.worker._hwnd_provider = lambda: 2
+            self.worker._tick()
+            self.assertEqual(wake.call_count, 3)
+            self.assertFalse(self.worker.snapshot()["onDemand"])
+
+    def test_stable_window_recovers_from_demand_mode(self):
+        healthy = dict(self.empty, healthy=True)
+        with patch.object(self.heal, "tree_stats",
+                          side_effect=[self.empty] * 3 + [healthy] * 3 + [self.empty]), \
+                patch.object(self.heal, "ensure_tree", return_value=True) as wake:
+            for _ in range(7):
+                self.worker._tick()
+            self.assertEqual(wake.call_count, 3)
+            self.assertFalse(self.worker.snapshot()["onDemand"])
+
+    def test_shell_with_search_controls_is_not_healthy(self):
+        root = NS(ClassName="Qt")
+        ids = ["search_list", "search_item_one", "title"]
+        auto = NS(ControlFromHandle=lambda h: root,
+                  WalkControl=lambda *a, **kw: [(NS(AutomationId=i), 1) for i in ids])
+        with patch.object(self.heal, "_uia", return_value=auto):
+            self.assertFalse(self.heal.is_tree_healthy(1))
+            ids.append("session_item_one")
+            self.assertTrue(self.heal.is_tree_healthy(1))
+
+    def test_cache_is_revalidated_and_only_empty_tree_is_woken(self):
+        s = object.__new__(window.SingleWindowSender)
+        s._uia_ready = True
+        s._uia_ready_at = window.time.time()
+        s._uia_hwnd = 1
+        s.main_hwnd = lambda: 1
+        s.windows = lambda: [1]
+        s._d = Mock()
+        nodes = []
+        auto = NS(ControlFromHandle=lambda h: h,
+                  WalkControl=lambda *a, **kw: [(node, 1) for node in nodes])
+        def restore(*args, **kwargs):
+            nodes.append(NS(AutomationId="chat_input_field"))
+            return True
+        with patch.dict(sys.modules, {"uiautomation": auto}), \
+                patch.object(self.heal, "ensure_tree", side_effect=restore) as wake:
+            self.assertIs(s._uia(), auto)
+            wake.assert_called_once()
+            s._uia_ready_at = 0
+            self.assertIs(s._uia(), auto)
+            wake.assert_called_once()
+
+    def test_transient_failure_does_not_disable_retry(self):
+        with patch.object(self.heal, "tree_stats", return_value=self.empty), \
+                patch.object(self.heal, "ensure_tree", side_effect=[False, True]) as wake:
+            self.worker._tick()
+            self.worker._tick()
+            self.assertEqual(self.worker.heal_count, 1)
+            self.assertEqual(wake.call_count, 2)
 
 
 class IsolationTests(unittest.TestCase):
@@ -748,6 +819,138 @@ class QueueTests(unittest.IsolatedAsyncioTestCase):
         self.assertFalse((await self.a._deliver_outbox(item))[0])
         self.assertEqual(item["status"], "unknown")
         sender.send_image.assert_called_once()
+
+    async def test_cold_single_failure_does_not_poison_next_two_jobs(self):
+        sender = object.__new__(postmsg.PostMsgSender)
+        sender.media_sender = Mock()
+        sender.media_sender.send_text.side_effect = [False, True, True]
+        sender._uia_until = 0
+        sender._wcdb_root = sender._wcdb_account = "offline"
+        for name in ("_hwnd", "_navigate", "_type", "_pause", "_key"):
+            setattr(sender, name, Mock())
+        self.a._ensure_sender.return_value = sender
+        with patch.object(postmsg, "_wcdb_wal_stamp", return_value=1), \
+                patch.object(postmsg, "time", NS(sleep=Mock())):
+            self.assertFalse(sender.send_text("test", "first"))
+            results = [(await self.a._deliver_outbox(await self.queue(t)))[0]
+                       for t in ("second", "third")]
+        self.assertEqual(results, [True, True])
+        self.assertEqual(sender.media_sender.send_text.call_count, 3)
+        self.assertEqual(sender._key.call_count, 1)
+
+    async def test_queue_pre_enter_failure_never_uses_coordinates(self):
+        sender = object.__new__(postmsg.PostMsgSender)
+        sender.media_sender = Mock()
+        sender.media_sender.send_text.return_value = False
+        sender._uia_until = 0
+        sender._hwnd = Mock(side_effect=AssertionError("unsafe coordinates"))
+        sender._wcdb_root = sender._wcdb_account = ""
+        self.assertIs(sender.send_queued("text", "test", "one", None), False)
+        sender._hwnd.assert_not_called()
+
+    async def test_direct_ambiguous_enter_never_switches_backend(self):
+        sender = object.__new__(postmsg.PostMsgSender)
+        inner = object.__new__(window.SingleWindowSender)
+        inner._lock = threading.RLock()
+        inner.send_text = Mock(side_effect=lambda *a, **kw: setattr(inner, "_text_maybe_sent", True) or False)
+        sender.media_sender = inner
+        sender._uia_until = 0
+        sender._wcdb_root = sender._wcdb_account = ""
+        sender._hwnd = Mock(side_effect=AssertionError("duplicate"))
+        self.assertFalse(sender.send_text("test", "text"))
+        sender._hwnd.assert_not_called()
+
+    async def test_late_receipt_only_matches_fresh_bot_text(self):
+        self.a.cfg["bot_wxid"] = "robot"
+        self.bot.send_text.return_value = None
+        row = dict(sender="robot", content="text", server_id="123", ts=int(adapter.time.time()) + 1, ltype=1)
+        self.a.source = NS(fetch_history=AsyncMock(return_value=[row]))
+        self.assertTrue((await self.a._deliver_outbox(await self.queue("text")))[0])
+        self.bot.send_text.assert_called_once()
+        for change in (dict(sender="other"), dict(ts=100), dict(server_id="0"),
+                       dict(content="other"), dict(ltype=3)):
+            self.a.source.fetch_history.return_value = [{**row, **change}]
+            self.assertFalse(await self.a._text_receipt("test", "text", 100))
+
+    async def test_unknown_notice_distinguishes_pending(self):
+        item = await self.queue("one")
+        item.update(status="unknown", inflight_part="text")
+        await self.queue("two")
+        self.a._owner_qq = lambda: "test"
+        self.a._qq_platform_id = lambda: "qq"
+        with patch.object(adapter, "_notify_qq", new=AsyncMock()) as notify:
+            await adapter.VchatGOAdapter._notify_queue(self.a, "核对", force=True)
+        text = notify.await_args.args[2]
+        self.assertIn("【微信发送待核对】", text)
+        self.assertIn("1 条待发", text)
+        self.assertIn("1 条待核对", text)
+
+    def test_empty_tree_reheals_before_reading_controls(self):
+        s = object.__new__(window.SingleWindowSender)
+        s._d = Mock()
+        s._controls = Mock(side_effect=[(None, None), ("new", "messages")])
+        healer = NS(ensure_tree=Mock(return_value=True))
+        with patch.dict(sys.modules, {window.__package__ + ".tree_healer": healer}):
+            self.assertEqual(s._controls_retry(1), ("new", "messages"))
+        healer.ensure_tree.assert_called_once_with(1, tries=1)
+
+    def test_changed_conversation_prevents_typing(self):
+        s = object.__new__(window.SingleWindowSender)
+        s._controls_retry = Mock(return_value=(Mock(), "messages"))
+        s._label = Mock(return_value="other")
+        self.assertEqual(s._text_controls(1, "test"), (None, None))
+
+    def test_missing_pattern_before_typing_refreshes_tree(self):
+        s = object.__new__(window.SingleWindowSender)
+        stale, fresh = Mock(), Mock()
+        stale.GetValuePattern.return_value = None
+        s._controls_retry = Mock(side_effect=[(stale, "m"), (fresh, "m")])
+        s._label = Mock(return_value="test")
+        s._uia_ready = True
+        with patch.object(window.time, "sleep"):
+            self.assertEqual(s._text_controls(1, "test"), (fresh, "m"))
+        self.assertFalse(s._uia_ready)
+
+    async def test_history_outage_is_not_permission_to_send_again(self):
+        self.a.cfg["bot_wxid"] = "robot"
+        self.bot.send_text.return_value = None
+        self.a.source = NS(fetch_history=AsyncMock(side_effect=TimeoutError()))
+        item = await self.queue("test")
+        await self.a._deliver_outbox(item)
+        await self.a._deliver_outbox(item)
+        self.bot.send_text.assert_called_once()
+        self.assertEqual(item["status"], "unknown")
+        self.assertNotIn("RuntimeError", item["last_error"])
+
+    async def test_restart_only_announces_new_interruption(self):
+        item = await self.queue("test")
+        item.update(status="sending", inflight_part="text")
+        store_ = self.a._outbox_store
+        store_.save([item])
+        recovered = store_.load()
+        self.assertTrue(store_.interrupted)
+        store_.save(recovered)
+        self.assertEqual(store_.load()[0]["status"], "unknown")
+        self.assertFalse(store_.interrupted)
+
+    def test_reacquire_stale_input_before_enter(self):
+        s = Mock()
+        s._keep_window = True
+        s._target.return_value = 1
+        s._label.return_value = "test"
+        s._render_children.return_value = []
+        s._user32.IsIconic.return_value = False
+        stale, fresh = Mock(), Mock()
+        s._text_controls = lambda *a: window.SingleWindowSender._text_controls(s, *a)
+        stale.GetValuePattern.side_effect = [Mock(), None]
+        fresh.GetValuePattern.side_effect = [Mock(), NS(Value="hello"), NS(Value="")]
+        s._controls_retry.side_effect = [(stale, "before"), (fresh, "before")]
+        s._controls.return_value = (fresh, "after")
+        s._tail.side_effect = lambda msgs: [msgs]
+        with patch.object(window.time, "sleep"):
+            self.assertTrue(window.SingleWindowSender._send_text_locked(s, "test", "hello"))
+        s._type_posted.assert_called_once()
+        self.assertEqual(s._user32.PostMessageW.call_count, 2)
 
     async def test_postmsg_ambiguous_text_only_changes_queue(self):
         item = await self.queue("text")

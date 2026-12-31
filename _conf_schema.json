@@ -77,12 +77,12 @@
     "default": false
   },
   "tree_heal_enabled": {
-    "description": "UIA 树自愈：微信的 Qt accessibility gate 是限时租约（实测 12~34 秒会塌成空壳），开启后后台巡检发现树塌就自动唤醒恢复，避免「有时能发有时发不出」",
+    "description": "巡检微信会话控件。反复失效时暂停空闲唤醒，由发送器按需恢复。",
     "type": "bool",
     "default": true
   },
   "tree_heal_interval": {
-    "description": "树自愈巡检间隔（秒）。树正常运行时不会自己塌（实测 90 秒纯读不塌），巡检只是兜底，健康时纯读不唤醒，默认 10 秒足够",
+    "description": "微信控件巡检间隔（秒）。默认 10 秒，操作时会另行检查当前窗口。",
     "type": "int",
     "default": 10
   },

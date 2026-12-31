@@ -124,6 +124,8 @@ class SingleWindowSender:
         self._user32 = ctypes.windll.user32
         self._uia_ready = False
         self._uia_ready_at = 0.0
+        self._uia_hwnd = 0
+        self._selecting_hwnd = False
         # 2026-11-14 实测：桌面同时开着**两个微信实例**——机器人的和主人自己的。
         # 两个主窗标题都是「微信」，按标题取第一个会把消息用主人的号发出去
         # （19:50 三条自检就是这么发错的：机器人库里记成 sender=主人 is_send=0）。
@@ -728,91 +730,51 @@ class SingleWindowSender:
 
     def _uia(self):
         import uiautomation as auto
-        import time
-        # 短缓存，避免每次发送都走 40 层控件树；但超过 5 秒就重新验证一次，
-        # 防止微信登录/重启后树已空、_uia_ready 还停在旧值。
-        if self._uia_ready and self._uia_ready_at and (time.time() - self._uia_ready_at) < 5.0:
-            return auto
-        if self._uia_ready:
+        from .tree_healer import ensure_tree
+        from .uia_lock import uia_guard
+
+        # 多实例消歧也会读会话行，不可从消歧路径再次递归选窗。
+        with uia_guard("single_uia"):
+            if getattr(self, "_selecting_hwnd", False):
+                return auto
+            cached = getattr(self, "_uia_hwnd", 0)
+            if (self._uia_ready and cached and time.time() - self._uia_ready_at < 5.0
+                    and controls.any_ready(auto, [cached])):
+                return auto
             self._uia_ready = False
-            self._uia_ready_at = 0.0
-        if not self._uia_ready:
-            # gate 开关是一次写入 Weixin.dll 的 1 字节；微信重启后会复位，
-            # 所以每次进程起来都得能自己唤醒。wechatauto 已随插件 vendor 一起分发，
-            # 不依赖 临时目录 下的临时目录。
-            vendor = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))), "vendor")
-            if os.path.isdir(vendor) and vendor not in sys.path:
-                sys.path.insert(0, vendor)
-            import time
-            hw = 0
-            for _attempt in range(3):
+            self._selecting_hwnd = True
+            try:
+                hw = self.main_hwnd()
+            finally:
+                self._selecting_hwnd = False
+            if not hw:
+                return auto
+            self._uia_hwnd = hw
+            candidates = [hw]
+            if not controls.any_ready(auto, candidates):
                 try:
-                    from wechatauto import accessibility
-                    hw = self.main_hwnd()
-                    if hw:
-                        accessibility.wake([hw])
-                except Exception:  # noqa: BLE001
-                    self._d("gate 唤醒失败，继续尝试 UIA")
-                # 2026-11-28：wechatauto 的 _mmui_present 只检查根窗口 ClassName
-                # 以 mmui:: 开头，微信空树时也会报“已物化”。必须看到真实子控件
-                # （会话行/输入框）才允许把 _uia_ready 置真，否则下次发送会一直
-                # 复用空树，表现就是“首屏 0 行，滚 12 步仍找不到会话”。
-                time.sleep(0.6)
-                try:
-                    # 2026-11-29：宽布局下聊天在独立 ChatSingleWindow，
-                    # 主窗 mmui::MainWindow 只有会话列表/渲染壳。兼容两种布局：
-                    # 主窗有 session_item_ 也算就绪，独立聊天窗有 chat_input_field
-                    # 也算就绪；否则只盯主窗会一直误报“UIA 树仍为空”。
-                    candidates = [hw] if hw else []
-                    try:
-                        for w in self.windows():
-                            if w and w not in candidates:
-                                candidates.append(w)
-                    except Exception:  # noqa: BLE001
-                        pass
-                    if controls.any_ready(auto, candidates):
-                        self._uia_ready = True
-                        self._uia_ready_at = time.time()
-                except Exception:  # noqa: BLE001
-                    pass
-                if self._uia_ready:
-                    break
-            if not self._uia_ready and hw:
-                try:
-                    if self._prime_uia_accessibility(hw):
-                        self._uia_ready = True
-                        self._uia_ready_at = time.time()
-                        log.info("[SINGLE] UIA 树空，已通过搜索框点击预热恢复")
-                except Exception:  # noqa: BLE001
-                    log.debug("[SINGLE] UIA 预热异常", exc_info=True)
+                    candidates.extend(w for w in self.windows() if w and w != hw)
+                except Exception:
+                    self._d("独立窗口枚举失败，仅校验主窗")
+                if not controls.any_ready(auto, candidates):
+                    ensure_tree(hw)
+            self._uia_ready = controls.any_ready(auto, candidates)
             if not self._uia_ready:
-                log.warning("[SINGLE] UIA 树仍为空（根为 mmui 但无会话行/输入框），本次不缓存，下次发送重试")
+                # 保留旧客户端的最后一层预热。只在正常恢复失败后尝试一次。
+                try:
+                    self._uia_ready = bool(self._prime_uia_accessibility(hw))
+                except Exception:
+                    log.debug("[SINGLE] UIA 预热失败", exc_info=True)
+            if self._uia_ready:
+                self._uia_ready_at = time.time()
+            else:
+                log.warning("[SINGLE] 未找到会话行或输入框，不缓存空树")
         return auto
 
     def _prime_uia_readonly(self, hwnd: int) -> bool:
-        """不注入任何输入，只重新取一次 UIA 根看控件是否已物化。
-
-        2026-12-08：投屏常驻程序让 idle 永远不达标，原来那条「主人正在
-        操作键鼠 → 直接放弃」会把 UIA 恢复路径锁死。这里只读重取，
-        树已经物化就直接放行，不再依赖真实鼠标预热。
-        """
-        try:
-            auto = self._uia()
-            root = auto.ControlFromHandle(hwnd)
-            if root is None:
-                return False
-            for c, _ in auto.WalkControl(root, maxDepth=8):
-                try:
-                    nm = (c.Name or "").strip()
-                    cl = str(c.ClassName or "")
-                    if ("ChatSessionCell" in cl or "ChatTextItemView" in cl
-                            or (nm and "搜索" in nm)):
-                        return True
-                except Exception:  # noqa: BLE001
-                    continue
-        except Exception:  # noqa: BLE001
-            return False
-        return False
+        """最后一次只读检查，不能重新进入 _uia 的恢复流程。"""
+        import uiautomation as auto
+        return controls.any_ready(auto, [hwnd])
 
     def _label(self, hwnd: int) -> str:
         try:
@@ -841,20 +803,7 @@ class SingleWindowSender:
             return controls.chat_pair(self._uia(), hwnd)
 
     def _controls_retry(self, hwnd: int, tries: int = 3):
-        """取输入框/消息列表；树塌了（gate 租约到期）就现场自愈再取。
-
-        2026-12-15 完整诊断结论（全部实测，非推断）：
-
-        * 微信 4.2.1.11 的 Qt accessibility gate 是**限时租约**，不是一次性开关：
-            SPI_SETSCREENREADER=0 → wake 后 79 节点，12~16 秒塌回 2 节点
-            SPI_SETSCREENREADER=1 → wake 后 79 节点，26~34 秒塌回 2 节点
-        * 一条消息的完整发送流程实测约 16 秒（日志 19:41 send_begin→成功）。
-          16 秒流程撞 12~16 秒租约 = 卡在边界，所以「有时能发有时发不出」。
-        * 窗口在虚拟屏外 vs 屏内不影响租约长短，只影响 PostMessage 能否被 Qt 收到。
-
-        对策：调 tree_healer.ensure_tree()——它会开读屏标志（延长租约）、
-        wake、并按真实控件校验，不依赖 `_uia_ready` 那个只看时间的 5 秒缓存。
-        """
+        """重取失效的 UIA 控件，不能根据就绪缓存推断本次输入框可用。"""
         inp, msgs = self._controls(hwnd)
         if inp is not None and msgs is not None:
             return inp, msgs
@@ -2409,6 +2358,26 @@ class SingleWindowSender:
                 except Exception:  # noqa: BLE001
                     pass
 
+    def _text_controls(self, hw, contact):
+        """树有会话行不等于输入框可读。重绘后丢弃旧代理并复核会话。"""
+        for attempt in range(2):
+            if attempt:
+                self._uia_ready = False
+                self._uia_ready_at = 0.0
+                time.sleep(0.25)
+            inp, msgs = self._controls_retry(hw)
+            try:
+                if inp is None or msgs is None or inp.GetValuePattern() is None:
+                    continue
+                if _same_name(self._label(hw), contact):
+                    return inp, msgs
+                log.warning("[SINGLE] 控件刷新后会话已改变，未回车")
+                return None, None
+            except Exception:
+                continue
+        log.warning("[SINGLE] 重取后输入框仍不可读，未回车")
+        return None, None
+
     def _send_text_locked(self, contact: str, text: str, can_send=None,
                           passive: bool = False) -> bool:
         if can_send and not can_send():
@@ -2427,9 +2396,8 @@ class SingleWindowSender:
         if not _same_name(self._label(hw), contact):
             log.warning("[SINGLE] 窗口身份不符（%s≠%s），发送中止", self._label(hw), contact)
             return False
-        inp, msgs = self._controls_retry(hw)
+        inp, msgs = self._text_controls(hw, contact)
         if inp is None:
-            log.warning("[SINGLE] %s 窗口里没有输入框", contact)
             return False
         before = self._tail(msgs)
         kids = [hw] + self._render_children(hw)
@@ -2457,17 +2425,24 @@ class SingleWindowSender:
             self._clear_input(kids, inp)
             self._type_posted(kids, want, attempt=attempt)
             time.sleep(0.5 if attempt == 0 else 0.8)
-            got = ""
-            try:
-                got = inp.GetValuePattern().Value or ""
-            except Exception:  # noqa: BLE001
-                pass
+            # Qt 重绘后旧 Edit 仍存在，但 ValuePattern 会消失。先回读新控件，
+            # 已写完整时不再清空重打；窗口身份改变时绝不继续操作。
+            for refresh in (False, True):
+                if refresh:
+                    inp, msgs = self._text_controls(hw, contact)
+                    if inp is None:
+                        return False
+                    kids = [hw] + self._render_children(hw)
+                try:
+                    got = inp.GetValuePattern().Value or ""
+                except Exception:
+                    got = ""
+                if norm(got) == want_norm:
+                    break
             if norm(got) == want_norm:
                 break
-            log.warning(
-                "[SINGLE] 输入框回读不一致（第 %d/3 次，%r≠%r）",
-                attempt + 1, got[:40], want[:40],
-            )
+            log.warning("[SINGLE] 回读不一致（第 %d/3 次，长度 %d/%d）",
+                        attempt + 1, len(got), len(want))
         else:
             # 全屏游戏/演示时绝不走 SetValue 兜底：Qt 收到 SetValue 会把窗口
             # 拉前台，哪怕 send_text 的 finally 之后还原，也会先抢一下焦点。
@@ -2487,7 +2462,11 @@ class SingleWindowSender:
             # 在屏外窗口上实测能写入；代价是 Qt 会把该窗提为前台，send_text 的
             # finally 会把前台还原。只在这条兜底路径上接受这个代价。
             try:
-                inp.GetValuePattern().SetValue(want)
+                pattern = inp.GetValuePattern()
+                if pattern is None:
+                    log.warning("[SINGLE] 输入框无 ValuePattern，未回车")
+                    return False
+                pattern.SetValue(want)
                 time.sleep(0.8)
                 got = inp.GetValuePattern().Value or ""
             except Exception as exc:  # noqa: BLE001
@@ -2511,6 +2490,9 @@ class SingleWindowSender:
             self._user32.ShowWindow(hw, 9)  # SW_RESTORE
             time.sleep(0.25)
         try:
+            if not _same_name(self._label(hw), contact) or (can_send and not can_send()):
+                log.warning("[SINGLE] 回车前会话或发送条件改变，已中止")
+                return False
             for t in kids:
                 self._text_maybe_sent = True
                 self._user32.PostMessageW(t, 0x0100, VK_RETURN, 0x001C0001)
@@ -2520,16 +2502,19 @@ class SingleWindowSender:
             deadline = time.time() + 6.0
             while time.time() < deadline:
                 time.sleep(0.5)
-                _, msgs2 = self._controls(hw)
+                edit, msgs2 = self._controls(hw)
+                if edit is None or msgs2 is None:
+                    self._uia_ready = False
+                    continue
                 after = self._tail(msgs2)
                 try:
-                    cleared = (inp.GetValuePattern().Value or "") == ""
-                except Exception:  # noqa: BLE001
-                    cleared = False
-                if cleared and after != before:
+                    cleared = edit.GetValuePattern().Value == ""
+                except Exception:
+                    continue
+                if cleared and after != before and _same_name(self._label(hw), contact):
                     self._d("发送成功 %s → %s", contact, after[-2:])
                     return True
-            log.warning("[SINGLE] 回车后消息列表没变化（before=%s）", before[-2:])
+            log.warning("[SINGLE] 已回车，未能同时确认会话、空输入框和消息列表变化")
             return False
         finally:
             if enter_was_iconic:

@@ -71,9 +71,6 @@ class PostMsgSender:
         self.media_clipboard_fallback = bool(media_clipboard_fallback)
         # 2026-12-08：UIA 树为空时允许从单窗路径回退到纯坐标路径
         self.text_uia_fallback = bool(text_uia_fallback)
-        # 2026-12-08：单窗路径在 UIA 树空时会磨 ~40s 才失败。失败一次后
-        # 短期内直接走纯坐标，避免每条消息都等 40s。10 分钟后自动重试单窗。
-        self._uia_until = 0.0
         self._wcdb_root = str(wcdb_root or "")
         self._wcdb_account = str(wcdb_account or "")
         # 2026-12-02：全屏判定的游戏类名/进程名单跟插件配置走；旧调用不传时
@@ -165,47 +162,25 @@ class PostMsgSender:
         return self.send_voice(contact, value, *args)
 
     def _send_text(self, contact: str, text: str, can_send=None, *, queued: bool) -> bool | None:
-        # 2026-11-29：文本改走 keep-window 单窗发送器（按 session_item_* 行
-        # 点击 + current_chat_name_label 校验），避免搜索框坐标点击命中偏了
-        # 把字打到别的会话。
-        # 2026-12-08 夜间：机器人微信窗口的 UIA 控件树只有 1 个节点
-        # （mmui 主视图未实例化），单窗路径 100% 失败，表现为「微信鱼完全
-        # 不回复」。实测纯坐标 PostMessage 路径（_navigate → WM_CHAR → Enter）
-        # 完全不依赖 UIA 树且能成功发送。故加自动回退：单窗失败时降级，
-        # 可用 text_uia_fallback=false 关掉回到严格模式。
-        import time as _time
-        skip_single = self.media_sender is not None and _time.time() < self._uia_until
-        if skip_single:
-            log.info("[POSTMSG→FAST] 单窗路径近期失败，直接走纯坐标 → %s", contact)
-        if self.media_sender is not None and not skip_single:
+        # 每条重新校验，不能让一次输入框失效改变后续任务的路由。
+        if self.media_sender is not None:
             try:
-                if queued and callable(getattr(type(self.media_sender), "send_checked_text", None)):
+                if callable(getattr(type(self.media_sender), "send_checked_text", None)):
                     ok = self.media_sender.send_checked_text(contact, text, can_send, passive=True)
                 else:
                     ok = self.media_sender.send_text(contact, text, can_send, passive=True)
-                if queued and ok is None:
-                    return None
-                log.info("[POSTMSG→SINGLE] 文本 → %s（会话行校验，无焦点）：%s",
-                         contact, "ok" if ok else "FAIL")
-                if ok:
-                    return True
-                if not getattr(self, "text_uia_fallback", True):
-                    return False
-                self._uia_until = _time.time() + 600.0
-                log.warning("[POSTMSG→FALLBACK] 单窗发送失败（UIA 树可能为空），"
-                            "降级到纯坐标 PostMessage（后续 10 分钟直达）→ %s", contact)
             except ScreenBusy:
                 raise
-            except Exception as exc:  # noqa: BLE001
+            except Exception:
                 if queued:
-                    raise  # 未知是否已按回车，不能换通道重投
-                log.exception("[POSTMSG→SINGLE] 文本发送异常")
-                log.warning("[POSTMSG→SINGLE] 异常类型=%s：%s", type(exc).__name__, exc)
-                if not getattr(self, "text_uia_fallback", True):
-                    return False
-                self._uia_until = _time.time() + 600.0
-                log.warning("[POSTMSG→FALLBACK] 单窗异常，降级到纯坐标 PostMessage → %s",
-                            contact)
+                    raise
+                log.exception("[POSTMSG] 单窗状态不明，停止切换通道")
+                return False
+            if ok is not False:
+                return ok
+            if queued or not getattr(self, "text_uia_fallback", True):
+                return False
+            log.warning("[POSTMSG] 本条直发在回车前失败，仅本次尝试坐标回退")
         if queued and hasattr(self, "screen_classes"):
             from .uia_native import wait_not_fullscreen
             if not wait_not_fullscreen(0.0, game_classes=self.screen_classes,
